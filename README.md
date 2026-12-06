@@ -15,7 +15,7 @@ and Codex CLI.
 | [agterm-backup](#agterm-backup)   | Reboot the Mac, get every running Claude/Codex session back resumed in its pane              |
 | [agterm-fork](#agterm-fork)       | Fork a live session into a sibling with the whole conversation                               |
 | [agterm-split-prs](#agterm-split-prs) | Hand each PR a session holds to a sibling session of its own, worktree and brief included   |
-| [agterm-relaunch](#agterm-relaunch) | Restart every running Claude in place via its own `/restart`, resumed with its flags         |
+| [agterm-relaunch](#agterm-relaunch) | Relaunch every running Claude one by one, resumed with its flags, checked at each step       |
 | [agterm-archive](#agterm-archive) | Park a whole workspace on disk, restore it later with every agent resumed                   |
 | [memory-review](#memory-review)   | Turn an agent's memory pile into one annotatable document, apply your verdicts safely       |
 | [revdiff-ru](#revdiff-ru)         | Code review with everything but the code translated to Russian, line numbers intact         |
@@ -260,22 +260,26 @@ Needs [agterm](https://github.com/umputun/agterm) and `gh`.
 
 ### agterm-relaunch
 
-Restarts every Claude Code running in agterm without losing a conversation, from inside each
-session: it types `/restart` at each idle claude's prompt. Claude's built-in `/restart` saves
-the session and relaunches itself, resumed, with the same launch flags. For when running
-sessions must pick up something they only read at startup — a new binary, `settings.json` env,
-MCP servers.
+Relaunches the Claude Code sessions running in agterm without losing a conversation, one pane
+at a time, so they pick up what they only read at startup — a new binary, `settings.json` env,
+MCP servers. Enter goes on `/restart` only when the slash menu highlights claude's built-in
+(a skill or a leftover entry with "restart" in its name can rank above it); otherwise claude is
+exited with Ctrl+C and resumed with `--resume <id>` and its original flags, after checking that
+the printed id and the folder are the expected ones. Every step is read back from the screen and
+the first anomaly stops the whole run.
 
 ```bash
-agterm-relaunch --dry-run   # what would restart
-agterm-relaunch             # /restart in each (skips mid-turn panes; --busy to include them)
-agterm-relaunch --hard      # old way: Ctrl+C, then `claude --resume <id> <flags>`
+agterm-relaunch --dry-run   # plan per pane (built-in or exit + resume, folder, id); types nothing
+agterm-relaunch             # relaunch pane by pane (skips mid-turn panes; --busy to include them)
+agterm-relaunch --hard      # always exit + resume, never the built-in /restart
 agterm-relaunch install     # add "Relaunch claude sessions" to the palette (cmd+ctrl+a>c)
 ```
 
-A pane with unsent text in its input box is left alone. Refusals claude prints (background
-work running, an old claude without `/restart`) are reported; `--hard` restarts those. The
-palette entry runs in an overlay on the current session and stays open with the report.
+Skipped and reported: a draft in the input box, a conversation that belongs to another folder
+than the pane's, background work that Ctrl+C would stop. From inside a Claude session it only
+prints the plan unless given `--yes`; a second run within 10 minutes is refused without
+`--force`. The palette entry runs in an overlay on the current session and stays open with the
+report.
 
 **Triggers:** `/bos:agterm-relaunch`, "restart all claude sessions".
 
