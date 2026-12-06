@@ -12,6 +12,7 @@ export const HEARTBEAT_MS = 5000
 export const STREAM_RESTART_MS = 3000
 export const MAX_REPORTS = 64
 export const DETACH_TIMEOUT_MS = 20000
+export const DETACH_BACKOFF_MS = 60000
 export const TITLE_READ_MAX = 4 * 1024 * 1024
 
 // Mirrors plugins/bos/mailbox/localmail/frames.py (exact wording).
@@ -59,7 +60,7 @@ export function classifyTurn(turnText, ours, pluginName) {
 
 const TOOLS = [
   {
-    name: 'sessions',
+    name: 'mailbox_sessions',
     description:
       'List the agent sessions on this machine that the local mailbox knows (Claude Code and Codex): ' +
       'name, harness, activity, folder, title and tags. Use a name from here with the send tool.',
@@ -67,7 +68,7 @@ const TOOLS = [
     isReadOnly: true,
   },
   {
-    name: 'send',
+    name: 'mailbox_send',
     description:
       'Send a message to another agent session on this machine by its name (see the sessions tool). ' +
       'Its answer comes back to you later as a message; do not wait or poll for it. ' +
@@ -83,7 +84,7 @@ const TOOLS = [
     },
   },
   {
-    name: 'name',
+    name: 'mailbox_name',
     description:
       'Rename a session in the local mailbox (this one by default): one word, no spaces, at most 64 characters.',
     inputSchema: {
@@ -96,7 +97,7 @@ const TOOLS = [
     },
   },
   {
-    name: 'tag',
+    name: 'mailbox_tag',
     description: 'Set key/value tags on a session in the local mailbox (this one by default), at most 8.',
     inputSchema: {
       type: 'object',
@@ -148,6 +149,7 @@ function createMailbox($) {
   let seq = 0
   let heartbeat = null
   let registering = null
+  let detachFailedAt = null
   let lastTitle = null
   const titleWatch = { path: null, offset: 0, custom: null, ai: null }
   const tools = new Map() // full tool name -> short name
@@ -225,6 +227,13 @@ function createMailbox($) {
     registered = false
   }
 
+  /** The server renames a session from its title: follow the name it answers. */
+  function follow(answered) {
+    if (typeof answered !== 'string' || !answered || answered === name) return
+    name = answered
+    status(`mailbox: ${name}`)
+  }
+
   // ---- registration ----------------------------------------------------------------
   function ensureRegistered() {
     if (superseded || ended) return Promise.resolve(false)
@@ -266,11 +275,18 @@ function createMailbox($) {
       r = await registerOnce()
     } catch (err) {
       if (!(err instanceof Unreachable)) throw err
+      const now = await $.clock.now()
+      if (detachFailedAt !== null && now - detachFailedAt < DETACH_BACKOFF_MS) {
+        status(UNREACHABLE)
+        return false
+      }
       try {
         await $.process.run([bin(), 'daemon', '--detach'], { timeoutMs: DETACH_TIMEOUT_MS })
         conn = null
         r = await registerOnce()
+        detachFailedAt = null
       } catch (err2) {
+        detachFailedAt = now
         status(UNREACHABLE)
         return false
       }
@@ -280,9 +296,9 @@ function createMailbox($) {
       return false
     }
     registered = true
-    name = r.data.name
+    name = null
+    follow(r.data.name)
     if (r.data.mailbox_bin) mailboxBin = r.data.mailbox_bin
-    status(`mailbox: ${name}`)
     await flushReports()
     startStream()
     void checkTitle()
@@ -311,6 +327,7 @@ function createMailbox($) {
     } else if (r.status === 409) {
       becomeSuperseded()
     } else {
+      follow(r.data.name)
       await flushReports()
       await checkTitle()
     }
@@ -334,7 +351,7 @@ function createMailbox($) {
 
   // ---- delivery reports --------------------------------------------------------------
   function report(messageId, fate, reason) {
-    const r = { message_id: messageId, fate }
+    const r = { session_id: sid, message_id: messageId, fate }
     if (reason) r.reason = reason
     reports.push(r)
     while (reports.length > MAX_REPORTS) reports.shift()
@@ -349,14 +366,15 @@ function createMailbox($) {
           const r = reports[0]
           let res
           try {
-            res = await post('/m/delivery', { session_id: sid, load_id: loadId, seq: ++seq, ...r })
+            res = await post('/m/delivery', { load_id: loadId, seq: ++seq, ...r })
           } catch {
             return
           }
-          if (res.status === 404) {
+          if (res.status === 404 && r.session_id === sid) {
             lostRegistration()
             return
           }
+          // a 404 for an earlier session id (before /clear): the server has dropped that session
           // 200, or a 4xx the server will never accept: either way it is settled
           if (reports[0] === r) reports.shift()
         }
@@ -480,6 +498,7 @@ function createMailbox($) {
     try {
       const r = await post('/m/event', { session_id: sid, load_id: loadId, seq: ++seq, type, ...extra })
       if (r.status === 404) lostRegistration()
+      else if (r.status === 200) follow(r.data.name)
     } catch {
       // liveness only
     }
@@ -504,7 +523,7 @@ function createMailbox($) {
       }
     }
     turn = { turnId: e.turnId, item, replied: false }
-    await event('turn-start', { turn_id: e.turnId })
+    void event('turn-start', { turn_id: e.turnId }) // liveness only: never hold the turn's start
   }
 
   async function onTurnComplete(e) {
@@ -585,7 +604,7 @@ function createMailbox($) {
 
   async function serveTool(short, e) {
     if (!(await ensureRegistered())) return { deny: `${UNREACHABLE}; try again in a moment` }
-    if (short === 'sessions') {
+    if (short === 'mailbox_sessions') {
       const r = await request('GET', `/m/sessions?session_id=${encodeURIComponent(sid)}`)
       if (r.status !== 200) return failure(r)
       const rows = (r.data.sessions || []).map((s) => {
@@ -599,7 +618,7 @@ function createMailbox($) {
       })
       return { result: rows.length ? rows.join('\n') : 'no sessions' }
     }
-    if (short === 'send') {
+    if (short === 'mailbox_send') {
       const to = String(e.to || '')
       const t = turn
       const asReply = !!(t && t.item && t.item.kind === 'message' && !t.replied && to === t.item.from)
@@ -609,18 +628,15 @@ function createMailbox($) {
       const head = asReply ? `replied to ${to}` : `sent to ${to}`
       return { result: [`${head} (${r.data.message_id})`, r.data.note].filter(Boolean).join('\n') }
     }
-    if (short === 'name') {
+    if (short === 'mailbox_name') {
       const body = { session_id: sid, name: String(e.name || '') }
       if (e.ref) body.ref = String(e.ref)
       const r = await post('/m/name', body)
       if (r.status !== 200) return failure(r)
-      if (!e.ref || e.ref === sid || e.ref === name) {
-        name = r.data.name
-        status(`mailbox: ${name}`)
-      }
+      if (!e.ref || e.ref === sid || e.ref === name) follow(r.data.name)
       return { result: `named ${r.data.name}` }
     }
-    if (short === 'tag') {
+    if (short === 'mailbox_tag') {
       const body = { session_id: sid, tags: e.tags || {} }
       if (e.ref) body.ref = String(e.ref)
       const r = await post('/m/tag', body)
@@ -666,7 +682,7 @@ function createMailbox($) {
   }
 
   function sessionState(e) {
-    if (e.status === 'waiting') void event('dialog-open')
+    if (e.status === 'waiting' && lastState !== 'waiting') void event('dialog-open')
     else if (e.status === 'busy' && lastState === 'waiting') void event('dialog-closed')
     lastState = e.status
   }

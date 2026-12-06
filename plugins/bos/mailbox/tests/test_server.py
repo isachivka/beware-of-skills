@@ -145,7 +145,7 @@ class ProtocolTest(InProcess):
         hb = {"session_id": A, "load_id": "L1", "seq": 1}
         self.assertEqual(self.m("/m/heartbeat", hb)[0], 404)
         self.register(A, "/w/alpha")
-        self.assertEqual(self.m("/m/heartbeat", hb), (200, {}))
+        self.assertEqual(self.m("/m/heartbeat", hb), (200, {"name": "alpha"}))
 
     def test_events_activity_and_stale_seq(self):
         self.register(A, "/w/alpha")
@@ -163,8 +163,12 @@ class ProtocolTest(InProcess):
         self.assertEqual(self.srv.registry.get(B).activity, "waiting")
         self.m("/m/event", dict(ev, seq=7, type="turn-end"))
         self.assertEqual(self.srv.registry.get(B).activity, "idle")
-        self.m("/m/event", dict(ev, seq=8, type="title", title="Fix the Parser"))
+        self.assertEqual(
+            self.m("/m/event", dict(ev, seq=8, type="title", title="Fix the Parser")), (200, {"name": "fix-the-parser"})
+        )
         self.assertEqual(self.srv.registry.get(B).name, "fix-the-parser")
+        self.assertEqual(self.m("/m/event", dict(ev, seq=8, type="turn-end")), (200, {"dropped": True, "name": "fix-the-parser"}))
+        self.assertEqual(self.m("/m/heartbeat", {"session_id": B, "load_id": "L1", "seq": 10}), (200, {"name": "fix-the-parser"}))
         self.assertEqual(self.m("/m/event", dict(ev, seq=9, type="bogus"))[0], 400)
 
     def test_name_tag_sessions_end(self):

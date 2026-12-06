@@ -91,7 +91,7 @@ test('session.start registers with the guarded request and shows the name', asyn
   assert.equal(typeof reg.body.load_id, 'string')
   assert.match(host.statusLine, /alpha/)
   const names = host.registeredTools.map((t) => t.name).sort()
-  assert.deepEqual(names, ['name', 'send', 'sessions', 'tag'])
+  assert.deepEqual(names, ['mailbox_name', 'mailbox_send', 'mailbox_sessions', 'mailbox_tag'])
   assert.ok(host.registeredTools.every((t) => t.isDeferred === false))
 })
 
@@ -460,4 +460,63 @@ test('dialog open and closed are reported from session.state', async () => {
   await settle()
   const ev = host.server.of('/m/event').map((r) => r.body.type)
   assert.deepEqual(ev, ['dialog-open', 'dialog-closed'])
+})
+
+test('the status line follows a rename the server answers (title-driven)', async () => {
+  const host = await started()
+  host.server.renameOnTitle = (title) => title.toLowerCase().replace(/\s+/g, '-')
+  host.files.set(host.transcript, '{"type":"ai-title","aiTitle":"Fix Parser","sessionId":"S1"}\n')
+  await host.advance(5000)
+  assert.equal(host.statusLine, 'mailbox: fix-parser')
+  host.server.nextName = 'renamed-elsewhere' // e.g. `mailbox name` from the CLI
+  await host.advance(5000)
+  assert.equal(host.statusLine, 'mailbox: renamed-elsewhere')
+})
+
+test('after /clear, an unconfirmed report goes out under the session it belongs to', async () => {
+  const host = await started()
+  host.autoSubmit = (text) => ({ text })
+  host.server.stop()
+  host.onDetach = () => {}
+  host.children[0].push(msg('a1'))
+  await settle()
+  host.sessionId = 'S2'
+  await host.emit('session.end', { reason: 'clear', sessionId: 'S1' }, (e) => ({ sessionId: e.sessionId }))
+  host.server.start()
+  await host.advance(5000)
+  await settle(100)
+  const d = host.server.of('/m/delivery').filter((r) => r.body.message_id === 'a1')
+  assert.ok(d.length >= 1)
+  assert.equal(d.at(-1).body.session_id, 'S1')
+  assert.equal(host.server.of('/m/register').at(-1).body.session_id, 'S2')
+})
+
+test('server unreachable: `daemon --detach` is not retried for 60 s after it failed', async () => {
+  const host = await started()
+  host.server.stop()
+  host.onDetach = () => {}
+  await host.advance(5000)
+  const detaches = () => host.runs.filter((r) => r.argv[1] === 'daemon').length
+  assert.equal(detaches(), 1)
+  await host.advance(30000)
+  assert.equal(detaches(), 1)
+  await host.advance(35000)
+  assert.equal(detaches(), 2)
+})
+
+test('turn.start does not wait for the server', async () => {
+  const host = await started()
+  let release
+  const hold = new Promise((r) => (release = r))
+  const fetch = host.$.http.fetch
+  host.$.http.fetch = async (url, init) => {
+    if (url.endsWith('/m/event')) await hold
+    return fetch(url, init)
+  }
+  const r = await Promise.race([
+    host.emit('turn.start', { text: 'hi', turnId: 't1' }, () => 'started'),
+    new Promise((res) => setTimeout(() => res('blocked'), 50)),
+  ])
+  assert.equal(r, 'started')
+  release()
 })

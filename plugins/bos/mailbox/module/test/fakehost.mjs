@@ -115,7 +115,7 @@ export class FakeServer {
         if (!this.sessions.has(body.session_id)) return { status: 404, body: { error: 'unknown session id' } }
         if (this.sessions.get(body.session_id) !== body.load_id)
           return { status: 409, body: { error: 'registered by another load' } }
-        return { status: 200, body: {} }
+        return { status: 200, body: { name: this.nextName } }
       case '/m/send':
         return { status: 200, body: { message_id: `m${++this.msgSeq}` } }
       case '/m/name':
@@ -132,6 +132,10 @@ export class FakeServer {
             ],
           },
         }
+      case '/m/event':
+        if (!this.sessions.has(body.session_id)) return { status: 404, body: { error: 'unknown session id' } }
+        if (body.type === 'title' && this.renameOnTitle) this.nextName = this.renameOnTitle(body.title)
+        return { status: 200, body: { name: this.nextName } }
       case '/m/end':
         this.sessions.delete(body.session_id)
         return { status: 200, body: {} }
@@ -246,7 +250,7 @@ export class FakeHost {
   }
 
   tool(short, args) {
-    return this.emit('tool.call', { tool: `mcp__${this.pluginName}__${short}`, tool_use_id: 'tu1', ...args }, () => ({
+    return this.emit('tool.call', { tool: `mcp__${this.pluginName}__mailbox_${short}`, tool_use_id: 'tu1', ...args }, () => ({
       deny: 'no hook answered',
     }))
   }

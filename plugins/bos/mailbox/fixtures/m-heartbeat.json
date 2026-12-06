@@ -10,7 +10,9 @@
         "seq": 1
       },
       "status": 200,
-      "response": {}
+      "response": {
+        "name": "alpha"
+      }
     },
     {
       "title": "unknown session: register again",

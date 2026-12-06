@@ -564,7 +564,7 @@ class Server(object):
         s = self._module_session(b)
         if _str(b, "load_id") != s.load_id:
             raise HttpError(409, "session %s is registered by another load" % s.id)
-        return {}
+        return {"name": s.name}
 
     def _m_event(self, b, q):
         s = self._module_session(b)
@@ -577,13 +577,14 @@ class Server(object):
         with self._lock:
             last_load, last = self._seq.get(s.id, (None, 0))
             if load != s.load_id or (load == last_load and seq <= last):
-                return {"dropped": True}
+                return {"dropped": True, "name": s.name}
             self._seq[s.id] = (load, seq)
         if typ == "title":
             _registry_call(self.registry.set_title, s.id, title)
         else:
             self.registry.set_activity(s.id, EVENT_ACTIVITY[typ])
-        return {}
+        cur = self.registry.get(s.id)
+        return {"name": cur.name if cur is not None else s.name}
 
     def _m_delivery(self, b, q):
         s = self._module_session(b)

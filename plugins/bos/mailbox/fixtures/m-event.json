@@ -12,7 +12,9 @@
         "turn_id": "t1"
       },
       "status": 200,
-      "response": {}
+      "response": {
+        "name": "alpha"
+      }
     },
     {
       "title": "turn end",
@@ -24,7 +26,9 @@
         "turn_id": "t1"
       },
       "status": 200,
-      "response": {}
+      "response": {
+        "name": "alpha"
+      }
     },
     {
       "title": "stale report is dropped",
@@ -37,7 +41,8 @@
       },
       "status": 200,
       "response": {
-        "dropped": true
+        "dropped": true,
+        "name": "alpha"
       }
     },
     {
@@ -50,7 +55,9 @@
         "title": "Alpha"
       },
       "status": 200,
-      "response": {}
+      "response": {
+        "name": "alpha"
+      }
     }
   ]
 }
