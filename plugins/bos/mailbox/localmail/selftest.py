@@ -853,7 +853,13 @@ def sc_lararium(r: Run, b: Budget, ev: List[str]) -> str:
                      lambda: [t for t in r.replies(a, bb.name) if mt in t or frames.MERGED_NOTICE in t], b,
                      timeout=90)
     ev.append("A got %r" % got[-1])
-    ev.append("B's prompts: %r" % [t[:80] for t in claude_prompts(bb.sid)[-3:]])
+    lar_in = wait_until("the lar message at B", lambda: [t for t in claude_prompts(bb.sid) if lt in t], b,
+                        timeout=60)
+    ev.append("B got from lar: %r" % lar_in[-1][:160])
+    time.sleep(min(10.0, max(0.0, b.left() - 2)))  # a late mailbox reply would carry the lar answer
+    late = [t for t in r.replies(a, bb.name) if lt in t]
+    if late:
+        raise Failed("the mailbox sender got the lar message's answer: %r" % late[-1])
     if lt in got[-1]:
         raise Failed("the mailbox sender got the lar message's answer")
     return "mailbox sender got %s" % ("the merged notice" if frames.MERGED_NOTICE in got[-1] else "its own answer")
