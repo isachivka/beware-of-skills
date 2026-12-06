@@ -1,31 +1,31 @@
 ---
-name: agterm-restart
+name: agterm-relaunch
 description: >
   Restart every Claude Code running in agterm in place by typing /restart into each one:
   claude's built-in /restart saves the session and relaunches itself, resumed, with its
   original launch flags. Picks up a new claude binary, settings.json env or MCP config
   without losing a conversation. --hard is the old Ctrl+C-and-resume way for a claude
-  without /restart. Also wires a "Restart claude sessions" palette entry.
+  without /restart. Also wires a "Relaunch claude sessions" palette entry.
 when_to_use: >
-  Trigger on: agterm-restart, /agterm-restart, "restart all claude sessions", "перезапусти
+  Trigger on: agterm-relaunch, /agterm-relaunch, "restart all claude sessions", "перезапусти
   все клоды", "relaunch claude everywhere", after changing settings.json env / OTel endpoint /
   MCP servers that running sessions read only at startup, after a claude update that running
   sessions should pick up.
 allowed-tools: [Bash]
 ---
 
-# agterm-restart
+# agterm-relaunch
 
 Only inside agterm.
 
 ```bash
-agterm-restart --dry-run          # list the panes it would restart, change nothing
-agterm-restart                    # type /restart into each of them
-agterm-restart --match review     # only panes whose "workspace / session" contains "review"
-agterm-restart --busy             # also panes whose status is active (Esc interrupts the turn first)
-agterm-restart --hard             # the old way: Ctrl+C, then `claude --resume <id> <flags>`
-agterm-restart install            # "Restart claude sessions" in the palette, chord cmd+ctrl+a>c
-agterm-restart uninstall
+agterm-relaunch --dry-run          # list the panes it would restart, change nothing
+agterm-relaunch                    # type /restart into each of them
+agterm-relaunch --match review     # only panes whose "workspace / session" contains "review"
+agterm-relaunch --busy             # also panes whose status is active (Esc interrupts the turn first)
+agterm-relaunch --hard             # the old way: Ctrl+C, then `claude --resume <id> <flags>`
+agterm-relaunch install            # "Relaunch claude sessions" in the palette, chord cmd+ctrl+a>c
+agterm-relaunch uninstall
 ```
 
 ## How it restarts
@@ -70,4 +70,4 @@ The palette entry runs the same thing (the `/restart` way) in an overlay on the 
 fired from, held open until a key is pressed so the report stays readable. The session under
 the overlay restarts too — typing goes under an overlay.
 
-Tests: `python3 -m pytest -q test_agterm_restart.py`.
+Tests: `python3 -m pytest -q test_agterm_relaunch.py`.
