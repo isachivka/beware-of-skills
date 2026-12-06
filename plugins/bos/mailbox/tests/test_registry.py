@@ -285,6 +285,35 @@ class RegistryTest(unittest.TestCase):
         self.assertNotIn("id1", data)
         self.assertIn("id2", data)
 
+    def test_offline_claude_session_ended_after_an_hour(self):
+        s = self.reg1("id1")
+        c = self.reg.register("cx1", "codex", "/w/x")
+        h = self.reg.register("h1", "codex-hooked", "/w/h", pid=7)
+        self.alive.add(7)
+        self.clock.t += registry.OFFLINE_END
+        self.assertEqual(self.reg.prune(), {})
+        self.clock.t += 1
+        self.assertEqual(self.reg.prune(), {"id1": "offline"})
+        self.assertTrue(s.ended)
+        self.assertFalse(c.ended)  # the adapter ends codex sessions
+        self.assertFalse(h.ended)  # its pid is alive
+        self.assertEqual(self.reg.prune(), {})  # reported once
+        # its name is held until it is pruned, then free
+        self.assertEqual(self.reg1("id2").name, "proj-2")
+        self.clock.t += registry.PRUNE_AFTER + 1
+        self.reg.prune()
+        self.assertIsNone(self.reg.get("id1"))
+        self.assertEqual(self.reg1("id3").name, "proj")
+
+    def test_offline_clock_restart_after_sleep(self):
+        s = self.reg1("id1")
+        self.clock.t += registry.OFFLINE_END + 100
+        self.reg.offline_clock_restart()
+        self.assertFalse(self.reg.is_live(s))
+        self.assertEqual(self.reg.prune(), {})
+        self.clock.t += registry.OFFLINE_END
+        self.assertEqual(self.reg.prune(), {"id1": "offline"})
+
     def test_tags_limit(self):
         self.reg1("id1")
         self.reg.tag("id1", dict(("k%d" % i, "v") for i in range(8)))

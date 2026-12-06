@@ -35,11 +35,13 @@ MAILBOX_BIN = str(Path(PKG_DIR).parent / "bin" / "mailbox")
 
 RELOADED = "session reloaded before delivery"
 ENDED = "session ended before delivery"
+OFFLINE = "session went offline before delivery"
 EVENT_ACTIVITY = {"turn-start": "running", "turn-end": "idle", "dialog-open": "waiting", "dialog-closed": "running"}
 EVENT_TYPES = tuple(EVENT_ACTIVITY) + ("title",)
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
 HOOK_ACTIVITY = {"SessionStart": "idle", "UserPromptSubmit": "running", "Stop": "idle"}
 REEXEC_DELAY = 0.2
+SLEPT_GAP = 60.0  # no tick for this long: the machine slept
 REEXEC_WANTED_ENV = "MAILBOX_REEXEC_WANTED"
 
 # Runs in its own session (setsid); forks once more so the server is no session leader and the
@@ -313,6 +315,7 @@ class Server(object):
         self._lock = threading.Lock()
         self._streams: Dict[str, "_StreamSlot"] = {}
         self._seq: Dict[str, Tuple[str, int]] = {}
+        self._last_tick = 0.0
         self._lock_fd: Optional[int] = None
         self._tcp = None
         self._unix = None
@@ -473,18 +476,26 @@ class Server(object):
                 self.log("tick failed:\n%s", traceback.format_exc())
 
     def tick(self) -> None:
+        now = time.time()
+        if self._last_tick and now - self._last_tick > max(SLEPT_GAP, 3 * self.tick_interval):
+            self.log("no tick for %.0f s (machine asleep?): offline sessions get a fresh hour", now - self._last_tick)
+            self.registry.offline_clock_restart()
+        self._last_tick = now
         before = [s.id for s in self.registry.all() if not s.ended]
-        self.registry.prune()
+        why = self.registry.prune()
         for sid in before:
             s = self.registry.get(sid)
             if s is None or s.ended:
-                self._ended(sid)
+                if why.get(sid) == "offline":
+                    self._ended(sid, OFFLINE, "offline")
+                else:
+                    self._ended(sid)
 
-    def _ended(self, sid: str) -> None:
-        self.store.drop_for(sid, ENDED)
+    def _ended(self, sid: str, reason: str = ENDED, why: Optional[str] = None) -> None:
+        self.store.drop_for(sid, reason)
         with self._lock:
             self._seq.pop(sid, None)
-        self.log("session %s ended", sid)
+        self.log("session %s ended%s", sid, " (%s)" % why if why else "")
 
     # ---- routing ---------------------------------------------------
 

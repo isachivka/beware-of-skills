@@ -7,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
-from localmail import PROTOCOL, VERSION, client, guard, paths, server
+from localmail import PROTOCOL, VERSION, client, guard, paths, registry, server
 from localmail.client import ClientError
 
 from . import helpers
@@ -408,6 +408,46 @@ class TickTest(InProcess):
         self.assertTrue(wait_for(lambda: self.srv.registry.get("hooked-1").ended, 3))
         self.assertTrue(wait_for(lambda: dropped, 3))
         self.assertEqual(dropped[0][0], "hooked-1")
+
+
+class OfflinePruneTest(InProcess):
+    """I4: a Claude session offline for over an hour is ended; its queue goes with a notice to senders."""
+
+    def test_offline_claude_session_ended_and_senders_told(self):
+        self.register(A, "/w/alpha")
+        self.register(B, "/w/beta")
+        alpha = StreamReader(self.open_stream(A))
+        beta = self.open_stream(B)
+        next(beta)
+        st, r = self.m("/m/send", {"session_id": A, "to": "beta", "text": "q?", "kind": "message"})
+        self.assertEqual(st, 200, r)
+        self.assertEqual(next(beta)["id"], r["message_id"])  # handed out; beta then vanishes without /m/end
+        self.srv.registry.get(B).last_seen -= registry.OFFLINE_END + 1
+        self.assertTrue(wait_for(lambda: self.srv.registry.get(B).ended, 3))
+        self.assertFalse(self.srv.registry.get(A).ended)
+        self.assertTrue(wait_for(lambda: alpha.messages(), 3))
+        self.assertEqual(alpha.messages()[0]["text"], "Not delivered to beta: " + server.OFFLINE)
+        self.assertEqual(self.srv.store.get(r["message_id"]).state, "removed")
+        self.assertNotIn("beta", [s["name"] for s in client.call("GET", "/sessions", state_dir=self.dir)["sessions"]])
+        # it comes back later: registers again under its name
+        self.assertEqual(self.register(B, "/w/beta", load="L2")["name"], "beta")
+
+
+
+class SleepGapTest(InProcess):
+    def start(self, **kw):
+        kw["tick_interval"] = 1000.0  # ticks only when the test calls tick()
+        return super().start(**kw)
+
+    def test_sleep_gap_gives_a_fresh_hour(self):
+        self.register(B, "/w/beta")
+        self.srv.registry.get(B).last_seen -= registry.OFFLINE_END + 1
+        self.srv._last_tick = time.time() - 3600  # the machine slept through the ticks
+        self.srv.tick()
+        self.assertFalse(self.srv.registry.get(B).ended)
+        self.srv.registry.get(B).last_seen -= registry.OFFLINE_END + 1
+        self.srv.tick()  # no gap now: ended
+        self.assertTrue(self.srv.registry.get(B).ended)
 
 
 class LogCapTest(unittest.TestCase):

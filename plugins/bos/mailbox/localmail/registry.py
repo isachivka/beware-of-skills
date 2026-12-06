@@ -13,6 +13,7 @@ from . import paths
 
 LIVE_WINDOW = 15.0
 PRUNE_AFTER = 3600.0
+OFFLINE_END = 3600.0  # a Claude Code session not heard from this long is ended (closed pane, crash, SIGKILL)
 ORPHAN_GRACE = 3600.0
 MAX_ALIASES = 16
 MAX_TAGS = 8
@@ -339,7 +340,19 @@ class Registry:
         with self._lock:
             return list(self._sessions.values())
 
-    def prune(self) -> None:
+    def offline_clock_restart(self) -> None:
+        """After the machine slept (the server did not tick), offline Claude Code sessions get a fresh
+        OFFLINE_END: they had no chance to send a heartbeat."""
+        with self._lock:
+            floor = self._clock() - LIVE_WINDOW - 0.001
+            for s in self._sessions.values():
+                if not s.ended and s.harness == "claude-code" and s.last_seen < floor:
+                    s.last_seen = floor
+
+    def prune(self) -> Dict[str, str]:
+        """End sessions that are gone (a codex-hooked pid that died; a Claude Code session offline for over
+        OFFLINE_END) and forget those ended over PRUNE_AFTER ago. The sessions ended now: id -> why."""
+        ended: Dict[str, str] = {}
         with self._lock:
             now = self._clock()
             changed = False
@@ -352,9 +365,15 @@ class Registry:
                     and not self._pid_alive(s.pid)
                 ):
                     s.ended, s.ended_at = True, now
+                    ended[s.id] = "process gone"
+                elif not s.ended and s.harness == "claude-code" and now - s.last_seen > OFFLINE_END:
+                    s.ended, s.ended_at = True, now
+                    ended[s.id] = "offline"
+                    self._persist(s)
                 if s.ended and s.ended_at is not None and now - s.ended_at > PRUNE_AFTER:
                     del self._sessions[s.id]
                     self._saved.pop(s.id, None)
                     changed = True
             if changed:
                 self._write()
+        return ended
