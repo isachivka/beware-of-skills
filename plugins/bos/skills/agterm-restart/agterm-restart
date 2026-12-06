@@ -37,6 +37,7 @@ SOCKET_OPT = (("--socket", os.environ.get("AGT_SOCKET") or os.environ["AGTERM_SO
 RESUME_RE = re.compile(r"claude (?:--resume|-r) ([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
 CTRL_C = "\x03"
+BACKSPACE = "\x7f"
 # claude's input line: the prompt glyph then a space, which it renders as a NBSP
 READY_RE = re.compile(r"^\u276f[ \xa0]", re.M)
 ESC = "\x1b"
@@ -196,6 +197,11 @@ def composer(text):
     return "" if body.startswith('Try "') else body
 
 
+def only_typed_key(box, key):
+    """Whether the input box holds just the key typed into it: what was there was a suggestion."""
+    return box == key
+
+
 def tail(t, n=40):
     return "\n".join(screen(t, 80).rstrip().splitlines()[-n:])
 
@@ -220,10 +226,18 @@ def send_restart(t, busy):
     box = composer(screen(t, 30))
     if box is None:
         return "not at its prompt"
-    if box:
-        return "unsent text in the input box — left alone"
     t["before"] = tail(t)
-    type_into(t, "/restart")
+    if box:
+        # a dimmed suggestion reads as text in a plain-text screen; one typed key tells them apart:
+        # a suggestion vanishes under it, a draft keeps it, and then the key is taken back
+        type_into(t, "/")
+        time.sleep(0.6)
+        if not only_typed_key(composer(screen(t, 30)), "/"):
+            type_into(t, BACKSPACE)
+            return "unsent text in the input box — left alone"
+        type_into(t, "restart")
+    else:
+        type_into(t, "/restart")
     time.sleep(0.6)
     type_into(t, "\r")
     return None
