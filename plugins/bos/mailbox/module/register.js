@@ -168,7 +168,17 @@ function createMailbox($) {
 
   // ---- plumbing ------------------------------------------------------------------
   const bin = () => mailboxBin || `${$.plugin.root}/bin/mailbox`
-  const status = (text) => $.ui.status(text)
+  // Only problems are shown: a healthy session keeps Claude Code's line clean.
+  let shownProblem = false
+  const status = (text) => {
+    shownProblem = true
+    $.ui.status(text)
+  }
+  const clearStatus = () => {
+    if (!shownProblem) return
+    shownProblem = false
+    $.ui.status('')
+  }
 
   async function resolveStateDir() {
     if (stateDir) return stateDir
@@ -231,9 +241,9 @@ function createMailbox($) {
 
   /** The server renames a session from its title: follow the name it answers. */
   function follow(answered) {
-    if (typeof answered !== 'string' || !answered || answered === name) return
+    if (typeof answered !== 'string' || !answered) return
+    clearStatus()
     name = answered
-    status(`mailbox: ${name}`)
   }
 
   // ---- registration ----------------------------------------------------------------
