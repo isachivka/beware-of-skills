@@ -10,7 +10,6 @@ and Codex CLI.
 | Skill                             | One line                                                                                     |
 | --------------------------------- | -------------------------------------------------------------------------------------------- |
 | [agent-pm](#agent-pm)             | Claude as a manager that only delegates: a fleet of worker sessions, briefs, gates, recovery  |
-| [peer-chat](#peer-chat)           | Claude Code and Codex talk to each other across a split pane                                 |
 | [agterm-backup](#agterm-backup)   | Reboot the Mac, get every running Claude/Codex session back resumed in its pane              |
 | [agterm-fork](#agterm-fork)       | Fork a live session into a sibling with the whole conversation                               |
 | [agterm-split-prs](#agterm-split-prs) | Hand each PR a session holds to a sibling session of its own, worktree and brief included   |
@@ -21,7 +20,6 @@ and Codex CLI.
 | [decomment](#decomment)           | Strip the comments an agent left that just restate the code                                 |
 | [cleanup](#cleanup)               | Tidy up after yourself and close your own agterm session                                     |
 | [agterm-ask](#agterm-ask)         | Ask a decision as a rich HTML page in an agterm overlay instead of AskUserQuestion           |
-| [lowkey](#lowkey)                 | Drive the lowkey browser from an agent: fill, click, upload, read a page as PDF, as the person |
 | [codex-proxy](#codex-proxy) (bosp) | An OpenAI-compatible localhost endpoint that runs on your ChatGPT/Codex subscription        |
 | [yt-dub](#yt-dub) (bosp)          | Yandex Russian voice-over for a YouTube video of any length, muxed in, optionally into Plex  |
 
@@ -76,19 +74,6 @@ Born from a real production day: a frontend redesign shipped through 3 feedback 
 
 > *You:* You are the manager for document-restoration. You do nothing by hand — you only brief the agents through agterm and check their work.
 > *Claude:* *(maps the sessions, asks who is who, and starts running the show)*
-
-### peer-chat
-
-Lets Claude Code and Codex talk directly across the two panes of one agterm split. A guarded helper
-checks that the target pane is running the expected agent and that its composer is empty before it
-types or submits anything. The skill never starts agents or answers permission and trust prompts.
-
-Stolen—with attribution—from
-[umputun/agterm's `two-agent-chat` recipe](https://github.com/umputun/agterm/tree/master/cookbook/two-agent-chat)
-under the MIT license. The published source is in `umputun/agterm`, not `umputun/cc-thingz`.
-
-**Triggers:** "chat with codex", "work with codex", "discuss this with codex", or an incoming
-`Chat from Codex:` prompt.
 
 ### agterm-backup
 
@@ -320,19 +305,6 @@ under `env` in `~/.claude/settings.json`. A plain yes/no is still asked in chat.
 
 **Triggers:** any real decision inside agterm (`AGTERM_ENABLED=1`), `/bos:agterm-ask`, "explain
 the options in a page".
-
-### lowkey
-
-Lets an agent work in [lowkey](https://bobuk.io/apps/lowkey/), a minimal WebKit browser where
-each saved site has its own signed-in profile, through its `lowkeyctl` helper: show or hide a
-site's window, list the page's controls, fill a labelled field, pick an option, click a button,
-attach a file, wait for a control, and read the page by exporting it to PDF. The agent acts
-inside the person's own session, so it confirms before anything that sends or changes data and
-never retries a click.
-
-**Requires:** lowkey 0.1.2+ in `/Applications`, `lowkeyctl` on PATH, `pdftotext` for reading pages.
-
-**Triggers:** lowkey, lowkeyctl, "click X on <alias>", "fill the form on <alias>", "save <alias> as PDF".
 
 ### cleanup
 
