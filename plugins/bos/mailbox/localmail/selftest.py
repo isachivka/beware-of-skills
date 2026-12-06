@@ -20,6 +20,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,8 @@ SCENARIO_TIMEOUT = 120.0
 CLAUDE_MODEL = "haiku"
 CLAUDE_TOOLS = ["mcp__bos__mailbox_send", "mcp__bos__mailbox_sessions", "mcp__bos__mailbox_name",
                 "mcp__bos__mailbox_tag"]
+LAR_SEND_TOOL = "mcp__lararium__send"  # allowed too, for the side-by-side scenario
+SETTLE = 10.0  # after the expected answer: nothing more may arrive
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent  # plugins/bos
 # A turn that keeps a Claude busy for ~30-60 s without any tool.
 BUSY_PROMPT = "Without using any tools, write every integer from 1 to 1500 in English words, separated by commas, nothing else."
@@ -47,6 +50,10 @@ class Skip(Exception):
 
 class Failed(Exception):
     pass
+
+
+class Aborted(BaseException):
+    """SIGTERM / SIGHUP: stop the scenarios, still clean up and write the report."""
 
 
 class Budget(object):
@@ -204,6 +211,22 @@ def claude_turn_inputs(session_id: str) -> List[str]:
     return out
 
 
+def claude_tool_inputs(session_id: str, tool: str) -> List[dict]:
+    """Inputs of the calls a Claude Code session made to one tool (its transcript)."""
+    out = []
+    for f in claude_home().glob("projects/*/%s.jsonl" % session_id):
+        for line in f.read_text(errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            content = (row.get("message") or {}).get("content") if row.get("type") == "assistant" else None
+            for c in content if isinstance(content, list) else []:
+                if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == tool:
+                    out.append(c.get("input") or {})
+    return out
+
+
 def claude_raw(session_id: str) -> str:
     return "".join(f.read_text(errors="replace") for f in claude_home().glob("projects/*/%s.jsonl" % session_id))
 
@@ -286,6 +309,26 @@ class Run(object):
         while client.ping(self.sd, timeout=0.5) is not None and time.monotonic() < end:
             time.sleep(0.1)
 
+    def server_restart(self) -> str:
+        """Restart the server; installed with the LaunchAgent loaded, through launchd (as the person's setup does)."""
+        if not self.dev and setup.autostart_loaded(setup.run_launchctl):
+            p = subprocess.run(["launchctl", "kickstart", "-k", "gui/%d/%s" % (os.getuid(), setup.LABEL)],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+            if p.returncode != 0:
+                raise Failed("launchctl kickstart failed: %s" % p.stdout.decode().strip())
+            end = time.monotonic() + 15
+            while client.ping(self.sd, timeout=0.5) is None and time.monotonic() < end:
+                time.sleep(0.2)
+            return "launchctl kickstart -k"
+        self.server_stop()
+        self.server_start()
+        return "stop + daemon --detach"
+
+    def queued(self, sid: str) -> Dict[str, str]:
+        """message id -> state of what the server still holds for a session (its persisted queue)."""
+        d = paths.read_json(self.sd / "sessions" / ("%s.json" % sid), {}) or {}
+        return {m.get("id"): m.get("state") for m in d.get("queue") or [] if isinstance(m, dict)}
+
     def status(self) -> dict:
         return client.call("GET", "/status", state_dir=self.sd)
 
@@ -326,7 +369,7 @@ class Run(object):
 
     def claude_argv(self, plugin_dir: Optional[Path] = None) -> List[str]:
         argv = [self.claude, "--model", CLAUDE_MODEL, "--permission-mode", "default",
-                "--allowedTools", ",".join(CLAUDE_TOOLS)]
+                "--allowedTools", ",".join(CLAUDE_TOOLS + ([LAR_SEND_TOOL] if self.lar else []))]
         plugin_dir = plugin_dir or self.plugin
         if plugin_dir is not None:
             argv += ["--plugin-dir", str(plugin_dir)]
@@ -433,6 +476,14 @@ class Run(object):
     def wait_idle(self, p: Pane, budget: Budget, timeout: float = 90) -> None:
         wait_until("%s to be idle" % p.label,
                    lambda: (self.session(p.sid) or {}).get("activity") == "idle", budget, timeout=timeout)
+
+    def exactly_once(self, what: str, count: Callable[[], int], ev: List[str], budget: Budget, n: int = 1) -> None:
+        """After the expected arrival: wait SETTLE, then nothing more may have arrived."""
+        time.sleep(max(0.0, min(SETTLE, budget.left() - 1)))
+        got = count()
+        ev.append("%s after %.0f s settle: %d" % (what, SETTLE, got))
+        if got != n:
+            raise Failed("%s: %d, expected exactly %d" % (what, got, n))
 
     def screen(self, p: Pane, n: int = 14) -> str:
         return tail(self.ag.text(p.agterm_id, p.pane), n)
@@ -541,7 +592,8 @@ def sc_claude_to_codex(r: Run, b: Budget, ev: List[str]) -> str:
     ev.append("X screen:\n" + r.screen(x))
     if tok not in got[-1]:
         raise Failed("reply without the token: %r" % got[-1])
-    return "Codex answered %s; the answer came back to Claude" % tok
+    r.exactly_once("replies from X at A", lambda: len(r.replies(a, x.name, tok)), ev, b)
+    return "Codex answered %s; the answer came back to Claude once" % tok
 
 
 def sc_codex_to_claude(r: Run, b: Budget, ev: List[str]) -> str:
@@ -616,6 +668,7 @@ def sc_rename(r: Run, b: Budget, ev: List[str]) -> str:
     r.ask_claude_to_send(a, [(bb.name, echo(tok))])
     got = wait_until("the reply from the new name", lambda: r.replies(a, bb.name, tok), b, timeout=90)
     ev.append("%s -> %s; A got %r" % (old, bb.name, got[-1]))
+    r.exactly_once("replies by the new name at A", lambda: len(r.replies(a, bb.name, tok)), ev, b)
     return "renamed %s -> %s; a message by the new name was answered" % (old, bb.name)
 
 
@@ -634,6 +687,8 @@ def sc_two_quick(r: Run, b: Budget, ev: List[str]) -> str:
         raise Failed("expected two separate answers, got merged notices %r" % merged)
     if any(t1 in t and t2 in t for t in got[0] + got[1]):
         raise Failed("one turn answered both messages")
+    r.exactly_once("replies at A for both tokens",
+                   lambda: len(r.replies(a, bb.name, t1)) + len(r.replies(a, bb.name, t2)), ev, b, n=2)
     return "each message got its own reply (%s, %s)" % (t1, t2)
 
 
@@ -651,6 +706,7 @@ def sc_busy(r: Run, b: Budget, ev: List[str]) -> str:
     wait_until("the busy note in A's tool result", lambda: note in claude_raw(a.sid), b, timeout=40)
     got = wait_until("the reply after B's turn", lambda: r.replies(a, bb.name, tok), b, timeout=110)
     ev.append("A was told: %r; then got %r" % (note, got[-1]))
+    r.exactly_once("replies after the busy turn at A", lambda: len(r.replies(a, bb.name, tok)), ev, b)
     return "queued with the busy note, delivered and answered after the turn"
 
 
@@ -662,23 +718,24 @@ def sc_restart(r: Run, b: Budget, ev: List[str]) -> str:
     wait_until("B running", lambda: (r.session(bb.sid) or {}).get("activity") == "running", b, timeout=30,
                every=0.3)
     tok = token("melon")
-    r.cli_send(bb.name, "Say only: %s" % tok)
+    mid = r.cli_send(bb.name, "Say only: %s" % tok)["message_id"]
     pid0 = r.status()["pid"]
     time.sleep(2)
-    r.server_stop()
-    r.server_start()
+    # the restart must happen mid-queue: still held by the server, B still in its turn
+    held = r.queued(bb.sid).get(mid)
+    act = (r.session(bb.sid) or {}).get("activity")
+    ev.append("before the restart: message %s %s, B %s" % (mid, held, act))
+    if held not in ("queued", "at-session") or act != "running":
+        raise Failed("not mid-queue at the restart (message %s, B %s)" % (held, act))
+    how = r.server_restart()
     pid1 = r.status()["pid"]
-    ev.append("server pid %s -> %s" % (pid0, pid1))
+    ev.append("server pid %s -> %s (%s)" % (pid0, pid1, how))
     wait_until("B registered again", lambda: (r.session(bb.sid) or {}).get("live"), b, timeout=30)
     wait_until("the message at B", lambda: r.messages(bb, "mailbox", tok), b, timeout=100)
     r.wait_idle(bb, b, timeout=60)
-    time.sleep(min(8.0, max(0.0, b.left() - 2)))
-    n = len(r.messages(bb, "mailbox", tok))
-    ev.append("B got the message %d time(s)" % n)
     if pid0 == pid1:
         raise Failed("the server did not restart")
-    if n != 1:
-        raise Failed("delivered %d times" % n)
+    r.exactly_once("the message at B", lambda: len(r.messages(bb, "mailbox", tok)), ev, b)
     return "delivered exactly once after the restart"
 
 
@@ -714,11 +771,15 @@ def sc_clear(r: Run, b: Budget, ev: List[str]) -> str:
     ev.append("id %s -> %s (name %s); old listed: %r" % (old, bb.sid, bb.name, gone))
     if gone is not None:
         raise Failed("the old id is still listed")
+    if bb.name != os.path.basename(bb.cwd):
+        raise Failed("the new id is named %r, expected the folder name %r (no old title, no -2)"
+                     % (bb.name, os.path.basename(bb.cwd)))
     r.rename(bb, "st-b3-%s" % r.tag)
     tok = token("kale")
     wait_until("B's stream", lambda: "no message stream" not in _try_send(r, bb.name, "Say only: %s" % tok), b,
                timeout=20)
     wait_until("the message at the new id", lambda: r.messages(bb, "mailbox", tok), b, timeout=60)
+    r.exactly_once("the message at the new id", lambda: len(r.messages(bb, "mailbox", tok)), ev, b)
     return "re-registered as %s and received" % bb.name
 
 
@@ -777,6 +838,7 @@ def sc_pair(r: Run, b: Budget, ev: List[str]) -> str:
     got = wait_until("the reply in the left pane", lambda: r.replies(left, right.name, tok), b, timeout=60)
     ev.append("left got %r" % got[-1])
     ev.append("right pane:\n" + r.screen(right))
+    r.exactly_once("replies at the left pane", lambda: len(r.replies(left, right.name, tok)), ev, b)
     return "%s asked %s in the split and got the answer" % (left.name, right.name)
 
 
@@ -793,6 +855,7 @@ def sc_cyrillic(r: Run, b: Budget, ev: List[str]) -> str:
     r.ask_claude_to_send(a, [(p.name, echo(tok))])
     got = wait_until("the reply from the Cyrillic name", lambda: r.replies(a, p.name, tok), b, timeout=90)
     ev.append("A got %r" % got[-1])
+    r.exactly_once("replies from the Cyrillic name at A", lambda: len(r.replies(a, p.name, tok)), ev, b)
     r.close(p)
     return "named %s, answered %s" % (p.name, tok)
 
@@ -809,7 +872,9 @@ def sc_reexec(r: Run, b: Budget, ev: List[str]) -> str:
     if not r.dev:
         pv = setup.plugin_version(setup.resolve_root(str(r.home)) or "")
         ev.append("server %s, installed plugin %s" % (st0["version"], pv))
-        if pv and pv != st0["version"]:
+        if not pv:
+            raise Failed("cannot read the installed plugin's version")
+        if pv != st0["version"]:
             raise Failed("server %s still behind the installed plugin %s" % (st0["version"], pv))
         return "server runs the installed plugin's version %s" % st0["version"]
     new = _bumped(VERSION)
@@ -829,40 +894,57 @@ def sc_reexec(r: Run, b: Budget, ev: List[str]) -> str:
     wait_until("C's stream", lambda: "no message stream" not in _try_send(r, c.name, "Say only: %s" % tok), b,
                timeout=20)
     wait_until("the message at C", lambda: r.messages(c, "mailbox", tok), b, timeout=60)
+    r.exactly_once("the message at C", lambda: len(r.messages(c, "mailbox", tok)), ev, b)
     r.close(c)
     return "re-exec'd %s -> %s in place; sessions re-registered and receive" % (st0["version"], new)
 
 
+def lar_replies(p: "Pane") -> List[str]:
+    """Replies Lararium delivered to a Claude (its plugin prompts framed by Lararium)."""
+    return [t for t in claude_prompts(p.sid) if "via Lararium" in t.split("\n", 1)[0] and t.startswith("Reply")]
+
+
 def sc_lararium(r: Run, b: Budget, ev: List[str]) -> str:
-    """Side by side with Lararium: a lar message and a mailbox message to the same Claude; the mailbox sender
-    gets only its own answer or the merged notice."""
+    """Side by side with Lararium: while the target runs a mailbox turn, a lar message arrives for it too. Each
+    sender gets only its own answer or the merged notice: the mailbox one through the mailbox, the lar one
+    through Lararium (A sends both, so both answers come back to A, told apart by their frames)."""
     if not r.lar:
         raise Skip("lar is not installed")
     a, bb = fx_a(r, b), fx_b(r, b)
     r.wait_idle(a, b)
     r.wait_idle(bb, b)
     mt, lt = token("mbx"), token("lar")
-    r.ask_claude_to_send(a, [(bb.name, echo(mt))])
-    time.sleep(3)
-    p = subprocess.run([r.lar, "send", bb.sid, echo(lt)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       timeout=30)
-    ev.append("lar send: %s" % p.stdout.decode(errors="replace").strip())
-    if p.returncode != 0:
-        raise Failed("lar send failed (exit %d)" % p.returncode)
-    got = wait_until("the mailbox answer at A",
-                     lambda: [t for t in r.replies(a, bb.name) if mt in t or frames.MERGED_NOTICE in t], b,
-                     timeout=90)
-    ev.append("A got %r" % got[-1])
-    lar_in = wait_until("the lar message at B", lambda: [t for t in claude_prompts(bb.sid) if lt in t], b,
-                        timeout=60)
-    ev.append("B got from lar: %r" % lar_in[-1][:160])
-    time.sleep(min(10.0, max(0.0, b.left() - 2)))  # a late mailbox reply would carry the lar answer
-    late = [t for t in r.replies(a, bb.name) if lt in t]
-    if late:
-        raise Failed("the mailbox sender got the lar message's answer: %r" % late[-1])
-    if lt in got[-1]:
-        raise Failed("the mailbox sender got the lar message's answer")
-    return "mailbox sender got %s" % ("the merged notice" if frames.MERGED_NOTICE in got[-1] else "its own answer")
+    base = len(r.replies(a, bb.name))  # earlier scenarios' replies from B
+    long_job = ("Without using any tools, write every integer from 1 to 600 in English words separated by commas, "
+                "then on a last line of its own write exactly %s" % mt)
+    r.ask_claude_to_send(a, [(bb.name, long_job)])
+    wait_until("B in the mailbox turn", lambda: r.messages(bb, a.name, mt) and
+               (r.session(bb.sid) or {}).get("activity") == "running", b, timeout=40, every=0.3)
+    r.wait_idle(a, b, timeout=30)
+    r.ag.prompt(a.agterm_id, 'Call the tool %s exactly once with to="%s" and text="%s". Call no other tool. '
+                'Then answer with the single word SENT.' % (LAR_SEND_TOOL, bb.sid, echo(lt)), a.pane)
+    wait_until("A's lar send", lambda: any(lt in str(i.get("text")) for i in claude_tool_inputs(a.sid, LAR_SEND_TOOL)),
+               b, timeout=30, every=0.5)
+    overlap = (r.session(bb.sid) or {}).get("activity") == "running" and len(r.replies(a, bb.name)) == base
+    ev.append("lar message sent while B's mailbox turn still ran: %s" % overlap)
+    if not overlap:
+        raise Failed("no overlap: B's mailbox turn ended before the lar message was sent")
+    lar0 = len(lar_replies(a))
+    wait_until("the mailbox answer at A", lambda: r.replies(a, bb.name)[base:], b, timeout=90)
+    wait_until("the lar answer at A", lambda: lar_replies(a)[lar0:], b, timeout=60)
+    time.sleep(max(0.0, min(SETTLE, b.left() - 1)))
+    mbx, lar = r.replies(a, bb.name)[base:], lar_replies(a)[lar0:]
+    ev.append("mailbox replies at A: %r" % [t[-160:] for t in mbx])
+    ev.append("lar replies at A: %r" % [t[:160] for t in lar])
+    if len(mbx) != 1:
+        raise Failed("%d mailbox replies, expected exactly 1" % len(mbx))
+    if lt in mbx[0] or not (mt in mbx[0] or frames.MERGED_NOTICE in mbx[0]):
+        raise Failed("the mailbox sender did not get only its own answer or the merged notice: %r" % mbx[0][-200:])
+    if any(mt in t for t in lar):
+        raise Failed("the lar sender got the mailbox message's answer")
+    return "mailbox sender got %s; lar sender got %s" % (
+        "the merged notice" if frames.MERGED_NOTICE in mbx[0] else "its own answer",
+        "its own answer" if any(lt in t for t in lar) else "Lararium's notice")
 
 
 SCENARIOS = [
@@ -904,6 +986,12 @@ def run_live(dev: bool, keep: bool, only: Optional[List[str]], out) -> int:
     results = []  # (name, status, detail, seconds, evidence)
     out.write("mailbox selftest --live%s (run %s, folders %s)\n" % (" --dev" if dev else "", r.tag, r.base))
     out.flush()
+    aborted = None
+
+    def on_signal(signum, frame):
+        raise Aborted("signal %d" % signum)
+
+    old = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         if dev:
             r.server_start()
@@ -933,29 +1021,52 @@ def run_live(dev: bool, keep: bool, only: Optional[List[str]], out) -> int:
             results.append((name, status, detail, secs, ev))
             out.write("%-4s %-17s %5.0fs  %s\n" % (status, name, secs, detail))
             out.flush()
+    except (KeyboardInterrupt, Aborted) as e:
+        aborted = "interrupted" if isinstance(e, KeyboardInterrupt) else "aborted by %s" % e
+        out.write("%s; cleaning up\n" % aborted)
     finally:
-        if not keep:
-            r.ag.close_all()
-            if dev:
-                try:
-                    r.server_stop()
-                except client.ClientError:
-                    pass
-        else:
-            out.write("kept: workspace %s, MAILBOX_HOME %s\n" % (WORKSPACE, r.sd))
-    report = write_report(r, started, results)
+        for sig in old:  # a second signal must not cut the cleanup short
+            signal.signal(sig, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            cleanup(r, keep, dev, out)
+        finally:
+            for sig, h in old.items():
+                signal.signal(sig, h)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+    report = write_report(r, started, results, aborted)
     counts = {s: sum(1 for x in results if x[1] == s) for s in ("PASS", "SKIP", "FAIL")}
-    out.write("%d pass / %d skip / %d fail; report: %s\n" % (counts["PASS"], counts["SKIP"], counts["FAIL"], report))
+    out.write("%d pass / %d skip / %d fail%s; report: %s\n" % (
+        counts["PASS"], counts["SKIP"], counts["FAIL"], " (%s)" % aborted if aborted else "", report))
+    if aborted:
+        return 130
     return 1 if counts["FAIL"] else 0
 
 
-def write_report(r: Run, started: str, results) -> Path:
+def cleanup(r: Run, keep: bool, dev: bool, out) -> None:
+    if keep:
+        out.write("kept: workspace %s, MAILBOX_HOME %s\n" % (WORKSPACE, r.sd))
+        return
+    try:
+        r.ag.close_all()
+    except Exception as e:  # noqa: BLE001 - still stop the server
+        out.write("closing the workspace failed: %s\n" % e)
+    if dev:
+        try:
+            r.server_stop()
+        except Exception as e:  # noqa: BLE001
+            out.write("stopping the dev server failed: %s\n" % e)
+
+
+def write_report(r: Run, started: str, results, aborted: Optional[str] = None) -> Path:
     d = r.sd / "selftest"
     d.mkdir(parents=True, exist_ok=True)
     path = d / ("%s.md" % started)
     lines = ["# mailbox selftest --live%s — %s" % (" --dev" if r.dev else "", started), "",
-             "mailbox %s; run %s; folders %s; state %s" % (VERSION, r.tag, r.base, r.sd), "",
-             "| scenario | result | seconds | detail |", "|---|---|---|---|"]
+             "mailbox %s; run %s; folders %s; state %s" % (VERSION, r.tag, r.base, r.sd), ""]
+    if aborted:
+        lines += ["**%s** — only the scenarios below ran." % aborted.capitalize(), ""]
+    lines += ["| scenario | result | seconds | detail |", "|---|---|---|---|"]
     for name, status, detail, secs, _ in results:
         lines.append("| %s | %s | %.0f | %s |" % (name, status, secs, detail.replace("|", "\\|")))
     for name, status, detail, secs, ev in results:

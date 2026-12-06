@@ -2,6 +2,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,6 +30,20 @@ class RecordsTests(unittest.TestCase):
                              ["The bos plugin sent a message:\nReply from b via mailbox:\n\nX1"])
             self.assertEqual(selftest.claude_prompts("S2"), [])
 
+    def test_claude_tool_inputs(self):
+        d = self.tmp / "claude" / "projects" / "-w"
+        d.mkdir(parents=True)
+        rows = [
+            {"type": "user", "message": {"content": "call mcp__lararium__send with LAR1"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "ok"},
+                {"type": "tool_use", "name": "mcp__lararium__send", "input": {"to": "b", "text": "LAR1"}}]}},
+        ]
+        (d / "S3.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.tmp / "claude")}):
+            self.assertEqual(selftest.claude_tool_inputs("S3", "mcp__lararium__send"), [{"to": "b", "text": "LAR1"}])
+            self.assertEqual(selftest.claude_tool_inputs("S3", "other"), [])
+
     def test_codex_user_texts_reads_user_messages(self):
         d = self.tmp / "codex" / "sessions" / "2026" / "12" / "06"
         d.mkdir(parents=True)
@@ -42,6 +57,70 @@ class RecordsTests(unittest.TestCase):
         (d / "rollout-2026-12-06T16-00-00-T1.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
         with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp / "codex")}):
             self.assertEqual(selftest.codex_user_texts("T1"), ["Message from a"])
+
+
+class AbortTests(unittest.TestCase):
+    """An interrupted run still closes what it started, stops the dev server and writes the report."""
+
+    def run_with(self, scenarios):
+        tmp = tempfile.mkdtemp()
+        closed, stopped = [], []
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGTERM_ENABLED": "1", "TMPDIR": tmp}), \
+                mock.patch.object(selftest, "SCENARIOS", scenarios), \
+                mock.patch.object(tempfile, "tempdir", tmp), \
+                mock.patch.object(selftest.Run, "server_start", lambda self: None), \
+                mock.patch.object(selftest.Run, "server_stop", lambda self: stopped.append(1)), \
+                mock.patch.object(selftest.Agterm, "close_all", lambda self: closed.append(1)):
+            code = selftest.run_live(True, False, None, out)
+        reports = list(Path(tmp).glob("mbst-*/state/selftest/*.md"))
+        return code, out.getvalue(), reports, closed, stopped
+
+    def test_ctrl_c(self):
+        def boom(r, b, ev):
+            raise KeyboardInterrupt
+
+        code, out, reports, closed, stopped = self.run_with(
+            [("one", lambda r, b, ev: "fine"), ("two", boom), ("three", lambda r, b, ev: "never")])
+        self.assertEqual(code, 130)
+        self.assertEqual((closed, stopped), ([1], [1]))
+        self.assertEqual(len(reports), 1)
+        text = reports[0].read_text()
+        self.assertIn("Interrupted", text)
+        self.assertIn("| one | PASS", text)
+        self.assertNotIn("| three |", text)
+
+    def test_sigterm(self):
+        import signal
+
+        def term(r, b, ev):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+            return "not reached"
+
+        code, out, reports, closed, stopped = self.run_with([("t", term)])
+        self.assertEqual(code, 130)
+        self.assertEqual((closed, stopped), ([1], [1]))
+        self.assertIn("Aborted by signal", reports[0].read_text())
+
+
+class QueueTests(unittest.TestCase):
+    def test_queued_reads_the_persisted_queue(self):
+        r = selftest.Run.__new__(selftest.Run)
+        r.sd = Path(tempfile.mkdtemp())
+        (r.sd / "sessions").mkdir()
+        (r.sd / "sessions" / "S.json").write_text(json.dumps(
+            {"owed": {}, "queue": [{"id": "m1", "state": "at-session"}, {"id": "m2", "state": "queued"}]}))
+        self.assertEqual(r.queued("S"), {"m1": "at-session", "m2": "queued"})
+        self.assertEqual(r.queued("none"), {})
+
+    def test_exactly_once(self):
+        r = selftest.Run.__new__(selftest.Run)
+        ev = []
+        with mock.patch.object(selftest, "SETTLE", 0.0):
+            r.exactly_once("x", lambda: 1, ev, selftest.Budget(5))
+            with self.assertRaises(selftest.Failed):
+                r.exactly_once("x", lambda: 2, ev, selftest.Budget(5))
 
 
 class CliTests(unittest.TestCase):
