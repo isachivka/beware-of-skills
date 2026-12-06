@@ -3,7 +3,7 @@ import os
 
 os.environ.setdefault("AGTERM_SOCKET", "/dev/null")
 mod = importlib.machinery.SourceFileLoader(
-    "agterm_restart", os.path.join(os.path.dirname(__file__), "agterm-restart")).load_module()
+    "agterm_relaunch", os.path.join(os.path.dirname(__file__), "agterm-relaunch")).load_module()
 
 SID = "0d7fc1de-bc54-4ef1-9dfd-c2a7811b56eb"
 

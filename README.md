@@ -15,7 +15,7 @@ and Codex CLI.
 | [agterm-backup](#agterm-backup)   | Reboot the Mac, get every running Claude/Codex session back resumed in its pane              |
 | [agterm-fork](#agterm-fork)       | Fork a live session into a sibling with the whole conversation                               |
 | [agterm-split-prs](#agterm-split-prs) | Hand each PR a session holds to a sibling session of its own, worktree and brief included   |
-| [agterm-restart](#agterm-restart) | Restart every running Claude in place via its own `/restart`, resumed with its flags         |
+| [agterm-relaunch](#agterm-relaunch) | Restart every running Claude in place via its own `/restart`, resumed with its flags         |
 | [agterm-archive](#agterm-archive) | Park a whole workspace on disk, restore it later with every agent resumed                   |
 | [memory-review](#memory-review)   | Turn an agent's memory pile into one annotatable document, apply your verdicts safely       |
 | [revdiff-ru](#revdiff-ru)         | Code review with everything but the code translated to Russian, line numbers intact         |
@@ -41,7 +41,7 @@ This repo is a Claude Code plugin marketplace. The plugin you want is **bos**; a
 
 Skills then invoke as `/bos:<skill>`, e.g. `/bos:agent-pm`. `/plugin update` keeps them current.
 
-The plugin's `bin/` (`agterm-backup`, `agterm-fork`, `agterm-restart`, `agterm-archive`,
+The plugin's `bin/` (`agterm-backup`, `agterm-fork`, `agterm-relaunch`, `agterm-archive`,
 `agterm-ask`) is on `PATH` inside a Claude Code session, so those commands run by name. The
 `install` subcommands that add agterm palette entries write wrappers to `~/.local/bin`; a wrapper
 resolves the newest copy in the plugin cache at call time, so it survives `/plugin update`.
@@ -258,7 +258,7 @@ Needs [agterm](https://github.com/umputun/agterm) and `gh`.
 
 **Triggers:** `/bos:agterm-split-prs`, "a session per PR", "split the PRs into sessions".
 
-### agterm-restart
+### agterm-relaunch
 
 Restarts every Claude Code running in agterm without losing a conversation, from inside each
 session: it types `/restart` at each idle claude's prompt. Claude's built-in `/restart` saves
@@ -267,17 +267,17 @@ sessions must pick up something they only read at startup — a new binary, `set
 MCP servers.
 
 ```bash
-agterm-restart --dry-run   # what would restart
-agterm-restart             # /restart in each (skips mid-turn panes; --busy to include them)
-agterm-restart --hard      # old way: Ctrl+C, then `claude --resume <id> <flags>`
-agterm-restart install     # add "Restart claude sessions" to the palette (cmd+ctrl+a>c)
+agterm-relaunch --dry-run   # what would restart
+agterm-relaunch             # /restart in each (skips mid-turn panes; --busy to include them)
+agterm-relaunch --hard      # old way: Ctrl+C, then `claude --resume <id> <flags>`
+agterm-relaunch install     # add "Relaunch claude sessions" to the palette (cmd+ctrl+a>c)
 ```
 
 A pane with unsent text in its input box is left alone. Refusals claude prints (background
 work running, an old claude without `/restart`) are reported; `--hard` restarts those. The
 palette entry runs in an overlay on the current session and stays open with the report.
 
-**Triggers:** `/bos:agterm-restart`, "restart all claude sessions".
+**Triggers:** `/bos:agterm-relaunch`, "restart all claude sessions".
 
 ### agterm-archive
 
