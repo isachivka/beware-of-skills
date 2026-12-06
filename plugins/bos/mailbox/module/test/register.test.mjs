@@ -402,6 +402,23 @@ test('after /clear the new id registers without the old conversation title', asy
   assert.equal(reg.body.title, undefined)
 })
 
+test('after /clear, an id still reporting the ended session is not registered again', async () => {
+  const host = await started()
+  host.files.set(host.transcript, '{"type":"ai-title","aiTitle":"Fix Parser","sessionId":"S1"}\n')
+  await host.advance(5000)
+  // $.session.id() still answers the old id for a moment after session.end
+  await host.emit('session.end', { reason: 'clear', sessionId: 'S1' }, (e) => ({ sessionId: e.sessionId }))
+  await host.advance(5000)
+  assert.equal(host.server.of('/m/register').filter((r) => r.body.session_id === 'S1').length, 1)
+  assert.equal(host.server.of('/m/end').length, 1)
+  host.sessionId = 'S2'
+  host.transcript = '/home/me/.claude/projects/w/S2.jsonl'
+  await host.advance(5000)
+  const reg = host.server.of('/m/register').at(-1)
+  assert.equal(reg.body.session_id, 'S2')
+  assert.equal(reg.body.title, undefined)
+})
+
 test('session.end resume behaves like clear', async () => {
   const host = await started()
   host.sessionId = 'S3'

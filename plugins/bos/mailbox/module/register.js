@@ -150,6 +150,7 @@ function createMailbox($) {
   let registering = null
   let detachFailedAt = null
   let lastTitle = null
+  const endedIds = new Set() // ended by /clear or resume: never registered again by this load
   const titleWatch = { path: null, offset: 0, custom: null, ai: null }
   const tools = new Map() // full tool name -> short name
 
@@ -279,7 +280,12 @@ function createMailbox($) {
 
   async function doRegister() {
     const id = await $.session.id()
+    if (endedIds.has(id)) return false // the host has not switched to the new id yet: the next tick does
     if (sid !== id) {
+      if (sid !== null) {
+        lastTitle = null // the new id's title comes from its own transcript
+        Object.assign(titleWatch, { path: null, offset: 0, custom: null, ai: null })
+      }
       sid = id
       stopStream()
     }
@@ -682,6 +688,7 @@ function createMailbox($) {
       }
     }
     if (reason === 'clear' || reason === 'resume') {
+      if (old) endedIds.add(old)
       lostRegistration() // the next heartbeat or prompt registers the new id
       lastTitle = null // the new id's title comes from its own transcript
       pending.length = 0
