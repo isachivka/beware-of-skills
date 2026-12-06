@@ -1,6 +1,7 @@
 """Session names, slugs and short codes."""
 import hashlib
 import re
+import unicodedata
 from typing import Optional, Set
 
 MAX_NAME = 64
@@ -8,21 +9,25 @@ MAX_SLUG = 32
 MIN_CODE = 5
 CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
 
-_NAME_RE = re.compile(r"^[\w.\-]+$", re.UNICODE)
-_BAD_RE = re.compile(r"[^\w.\-]+|_+", re.UNICODE)
-_SLUG_BAD_RE = re.compile(r"[\W_]+", re.UNICODE)
+_FORBIDDEN = "@:/"
+
+
+def _bad_char(ch: str) -> bool:
+    return ch in _FORBIDDEN or ch.isspace() or unicodedata.category(ch) == "Cc"
 
 
 def provisional_name(cwd: str, branch: Optional[str]) -> str:
     base = cwd.rstrip("/").rsplit("/", 1)[-1]
     raw = base + ("-" + branch if branch else "")
-    name = _BAD_RE.sub("-", raw).strip("-.")
-    name = re.sub(r"-{2,}", "-", name)[:MAX_NAME].strip("-.")
+    name = "".join("-" if _bad_char(c) else c for c in raw)[:MAX_NAME]
     return name or "session"
 
 
 def slug(title: str) -> str:
-    s = _SLUG_BAD_RE.sub("-", title.lower()).strip("-")
+    keep = "".join(
+        c if unicodedata.category(c)[0] in "LNM" else "-" for c in title.lower()
+    )
+    s = re.sub(r"-{2,}", "-", keep).strip("-")
     if len(s) > MAX_SLUG:
         cut = s[:MAX_SLUG]
         i = cut.rfind("-")
@@ -37,8 +42,8 @@ def check_name(name: str) -> Optional[str]:
         return "name is empty"
     if len(name) > MAX_NAME:
         return "name is longer than %d characters" % MAX_NAME
-    if not _NAME_RE.match(name):
-        return "name may contain only letters, digits, '-', '_' and '.' (no spaces or '@')"
+    if any(_bad_char(c) for c in name):
+        return "name must not contain whitespace, control characters, '@', ':' or '/'"
     return None
 
 

@@ -16,7 +16,7 @@ def state_dir() -> Path:
 def atomic_write(path: Path, data: bytes, fsync: bool = False) -> None:
     """Write data to path with mode 0600 via temp file + rename."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as f:
