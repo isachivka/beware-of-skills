@@ -241,6 +241,10 @@ class WS(object):
     # closing
 
     def _shutdown(self) -> None:
+        try:  # wakes a reader blocked in select on another thread
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self.sock.close()
         except OSError:

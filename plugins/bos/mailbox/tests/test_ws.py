@@ -191,6 +191,24 @@ class WebSocketTest(FakeBase):
         with self.assertRaises(WSClosed):
             c.send_json({"method": "late"})
 
+    def test_close_wakes_blocked_reader(self):
+        c = self.connect(init=True)
+        got = []
+
+        def reader():
+            try:
+                c.recv_json(None)
+            except Exception as e:
+                got.append(e)
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        time.sleep(0.1)
+        c.close()
+        t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertIsInstance(got[0], WSClosed)
+
     def test_connect_refused(self):
         self.fake.stop()
         with self.assertRaises(OSError):
@@ -274,9 +292,41 @@ class FakeCodexTest(FakeBase):
         self.assertEqual([(a["text"], a["phase"]) for a in agent], [("looking", "commentary"), ("the answer", "final_answer")])
         tc = self.next_note(c, "turn/completed")["params"]
         self.assertEqual((tc["threadId"], tc["turn"]["id"], tc["turn"]["status"]), (tid, turn_id, "completed"))
-        self.assertEqual([i["type"] for i in tc["turn"]["items"]], ["userMessage", "agentMessage", "agentMessage"])
+        self.assertEqual((tc["turn"]["items"], tc["turn"]["itemsView"]), ([], "notLoaded"))
         st = self.next_note(c, "thread/status/changed")["params"]
         self.assertEqual(st["status"], {"type": "idle"})
+
+    def test_turn_completed_items_opt_in(self):
+        c, tid = self._subscribed()
+        self.fake.complete_with_items = True
+        self.fake.start_turn(tid, "typed")
+        self.fake.agent_message(tid, "answer")
+        self.fake.complete_turn(tid)
+        tc = self.next_note(c, "turn/completed")["params"]["turn"]
+        self.assertEqual(([i["type"] for i in tc["items"]], tc["itemsView"]), (["userMessage", "agentMessage"], "full"))
+        self.fake.start_turn(tid, "again")
+        self.fake.complete_turn(tid, with_items=False)
+        self.assertEqual(self.next_note(c, "turn/completed")["params"]["turn"]["items"], [])
+
+    def test_unload_on_last_unsubscribe(self):
+        self.fake.unload_on_last_unsubscribe = True
+        c, held = self._subscribed()
+        free = self.fake.create_thread(held=False)
+        self.call(c, "thread/resume", {"threadId": free})
+        self.assertEqual(self.call(c, "thread/unsubscribe", {"threadId": held})["result"], {"status": "unsubscribed"})
+        self.assertEqual(self.call(c, "thread/unsubscribe", {"threadId": free})["result"], {"status": "unsubscribed"})
+        self.assertEqual(self.next_note(c, "thread/closed")["params"], {"threadId": free})
+        self.assertEqual(self.call(c, "thread/loaded/list")["result"]["data"], [held])
+        r = self.call(c, "thread/resume", {"threadId": free})["result"]  # cold resume loads it again
+        self.assertEqual(r["thread"]["status"], {"type": "idle"})
+        self.assertEqual(sorted(self.fake.loaded()), sorted([held, free]))
+
+    def test_bad_client_json_recorded(self):
+        c = self.connect(init=True)
+        c.send_text("{not json")
+        self.assertIn("result", self.call(c, "thread/loaded/list"))
+        self.assertEqual(len(self.fake.protocol_errors), 1)
+        self.assertIn("bad JSON", self.fake.protocol_errors[0])
 
     def test_turn_start_on_busy_thread_joins_running_turn(self):
         c, tid = self._subscribed()

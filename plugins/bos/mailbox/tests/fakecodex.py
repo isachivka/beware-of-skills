@@ -142,7 +142,12 @@ class Conn(object):
                 if not fin:
                     continue
                 data, frag = b"".join(frag), []
-                self.fake._handle(self, json.loads(data.decode("utf-8")))
+                try:
+                    msg = json.loads(data.decode("utf-8"))
+                except ValueError as e:
+                    self.fake.protocol_errors.append("bad JSON from client: %s" % e)
+                    continue
+                self.fake._handle(self, msg)
         except OSError:
             pass
         finally:
@@ -151,8 +156,9 @@ class Conn(object):
 
 
 class FakeThread(object):
-    def __init__(self, tid, cwd, name, history):
+    def __init__(self, tid, cwd, name, history, held=True):
         self.id = tid
+        self.held = held  # another client (the terminal) keeps it loaded
         self.cwd = cwd
         self.name = name
         self.history = history
@@ -223,6 +229,11 @@ class FakeCodex(object):
         self.on_turn_start = None  # fn(thread_id, turn_id, params) after our turn/start is answered
         self.accept_override = None  # wrong Sec-WebSocket-Accept, for tests
         self.handshake_status = "101 Switching Protocols"
+        # The real turn/completed may carry no items; answers are read from item/* notifications.
+        self.complete_with_items = False
+        # The real daemon unloads a thread nobody holds once its last subscriber leaves (after
+        # thread_unload_delay_secs): thread/closed, then status notLoaded. Here it happens at once.
+        self.unload_on_last_unsubscribe = False
         self._fail = {}  # method -> list of errors for the next calls
         self._ids = itertools.count(1)
         self._srv = None
@@ -281,11 +292,12 @@ class FakeCodex(object):
 
     # scripting
 
-    def create_thread(self, thread_id=None, cwd="/tmp/project", name=None, history=True):
-        """A thread loaded in the daemon. history=False: fresh, thread/resume fails until its first prompt."""
+    def create_thread(self, thread_id=None, cwd="/tmp/project", name=None, history=True, held=True):
+        """A thread loaded in the daemon. history=False: fresh, thread/resume fails until its first prompt.
+        held=False: no other client keeps it (see unload_on_last_unsubscribe)."""
         tid = thread_id or str(uuid.uuid4())
         with self.lock:
-            t = FakeThread(tid, cwd, name, history)
+            t = FakeThread(tid, cwd, name, history, held)
             self.threads[tid] = t
         self.broadcast("thread/started", {"thread": t.wire()})
         return tid
@@ -323,8 +335,11 @@ class FakeCodex(object):
             t.turn["items"].append(done)
         self.subscribed_notify(tid, "item/completed", {"item": done, "threadId": tid, "turnId": turn_id, "completedAtMs": int(time.time() * 1000)})
 
-    def complete_turn(self, tid, status="completed", error=None):
-        """End the running turn: turn/completed, then thread/status/changed idle."""
+    def complete_turn(self, tid, status="completed", error=None, with_items=None):
+        """End the running turn: turn/completed, then thread/status/changed idle.
+
+        turn/completed carries items: [] / itemsView "notLoaded" unless with_items (default
+        self.complete_with_items) is set."""
         with self.lock:
             t = self.threads[tid]
             turn = t.turn
@@ -335,7 +350,10 @@ class FakeCodex(object):
                 turn["error"] = {"message": error, "codexErrorInfo": None, "additionalDetails": None, "misalignment": None}
             t.turns.append(turn)
             t.status = {"type": "idle"}
-        self.subscribed_notify(tid, "turn/completed", {"threadId": tid, "turn": dict(turn, itemsView="full")})
+        if with_items is None:
+            with_items = self.complete_with_items
+        wire = dict(turn, itemsView="full") if with_items else dict(turn, items=[], itemsView="notLoaded")
+        self.subscribed_notify(tid, "turn/completed", {"threadId": tid, "turn": wire})
         self.broadcast("thread/status/changed", {"threadId": tid, "status": {"type": "idle"}})
         return turn["id"]
 
@@ -564,6 +582,13 @@ class FakeCodex(object):
             if tid not in conn.subscribed:
                 return {"status": "notSubscribed"}
             conn.subscribed.discard(tid)
+            unload = (
+                self.unload_on_last_unsubscribe
+                and not t.held
+                and not any(tid in c.subscribed for c in self.conns)
+            )
+        if unload:
+            after.append(lambda: self.close_thread(tid))
         return {"status": "unsubscribed"}
 
     def _m_turn_start(self, conn, params, after):
