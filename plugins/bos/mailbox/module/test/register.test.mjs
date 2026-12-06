@@ -419,6 +419,36 @@ test('after /clear, an id still reporting the ended session is not registered ag
   assert.equal(reg.body.title, undefined)
 })
 
+test('clear S1 -> S2, then resume S1 in the same Claude: S1 registers again and receives', async () => {
+  const host = await started()
+  host.sessionId = 'S2'
+  await host.emit('session.end', { reason: 'clear', sessionId: 'S1' }, (e) => ({ sessionId: e.sessionId }))
+  await host.advance(5000)
+  assert.equal(host.server.of('/m/register').at(-1).body.session_id, 'S2')
+  host.sessionId = 'S1'
+  await host.emit('session.end', { reason: 'resume', sessionId: 'S2' }, (e) => ({ sessionId: e.sessionId }))
+  await host.advance(5000)
+  assert.equal(host.server.of('/m/register').at(-1).body.session_id, 'S1')
+  const child = host.children.at(-1)
+  assert.equal(child.argv[2], 'S1')
+  const before = host.submits.length
+  child.push(msg('r1', 'back again'))
+  await settle()
+  assert.equal(host.submits.length, before + 1)
+  assert.equal(host.submits.at(-1).text, frameMessage('beta', 'back again'))
+})
+
+test('session.start for an ended id clears the block', async () => {
+  const host = await started()
+  await host.emit('session.end', { reason: 'clear', sessionId: 'S1' }, (e) => ({ sessionId: e.sessionId }))
+  await host.advance(5000)
+  const n = host.server.of('/m/register').length
+  await host.emit('session.start', { cwd: host.cwd, surface: 'terminal', isInteractive: true }, (e) => ({ cwd: e.cwd }))
+  await settle()
+  assert.equal(host.server.of('/m/register').length, n + 1)
+  assert.equal(host.server.of('/m/register').at(-1).body.session_id, 'S1')
+})
+
 test('session.end resume behaves like clear', async () => {
   const host = await started()
   host.sessionId = 'S3'

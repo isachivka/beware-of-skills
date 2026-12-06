@@ -150,7 +150,9 @@ function createMailbox($) {
   let registering = null
   let detachFailedAt = null
   let lastTitle = null
-  const endedIds = new Set() // ended by /clear or resume: never registered again by this load
+  // ended by /clear or resume: blocked only while the host may still answer it as current, i.e. until another
+  // id has registered (or a session.start names it again), so a later /resume of it works
+  const endedIds = new Set()
   const titleWatch = { path: null, offset: 0, custom: null, ai: null }
   const tools = new Map() // full tool name -> short name
 
@@ -315,6 +317,7 @@ function createMailbox($) {
       return false
     }
     registered = true
+    endedIds.clear() // the switch is over: any of them may come back by /resume
     name = null
     follow(r.data.name)
     if (r.data.mailbox_bin) mailboxBin = r.data.mailbox_bin
@@ -668,6 +671,7 @@ function createMailbox($) {
 
   // ---- what the hooks call ------------------------------------------------------------
   async function start() {
+    endedIds.delete(await $.session.id())
     await registerTools()
     try {
       await ensureRegistered()
