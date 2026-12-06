@@ -91,9 +91,27 @@ def main():
     check("as-of iso utc", m.parse_as_of("2026-09-05T12:04:01Z"),
           m.parse_ts("2026-09-05T12:04:01Z"))
 
+    # --- a split's right agent after its left half was closed --------------------------
+    lone = {("P", "left"): {}}
+    split = {("P", "left"): {}, ("P", "right"): {}}
+    check("right record, right half gone -> left",
+          m.pane_for(("P", "right"), {("P", "right"): {}}, lone), ("P", "left"))
+    check("right record, left has its own record -> no guess",
+          m.pane_for(("P", "right"), {("P", "right"): {}, ("P", "left"): {}}, lone), None)
+    check("right record, still split -> right", m.pane_for(("P", "right"), {}, split),
+          ("P", "right"))
+    check("scratch record never moves", m.pane_for(("P", "scratch"), {}, lone), None)
+    check("pane gone -> None", m.pane_for(("Q", "right"), {}, lone), None)
+
+    hidden = {"workspaces": [{"name": "W", "sessions": [{
+        "id": "p", "split": False, "splitForeground": ["codex"],
+        "surfaces": [{"kind": "left"}, {"kind": "right", "visible": False}]}]}]}
+    check("hidden right half is still a pane",
+          sorted(m._tree_panes(hidden)), [("P", "left"), ("P", "right")])
+
     for f in failures:
         print("FAIL " + f)
-    total = 24
+    total = 30
     print("%d passed, %d failed" % (total - len(failures), len(failures)))
     return 1 if failures else 0
 

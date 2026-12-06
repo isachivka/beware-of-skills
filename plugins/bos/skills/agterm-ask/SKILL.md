@@ -74,6 +74,12 @@ Available out of the box:
 - **Charts**: inline SVG is preferred, since it needs nothing. For a real chart library add
   `<script src="https://cdn.jsdelivr.net/npm/…@exact-version">` in the fragment; JS is on.
 - **Extra fields**: any other named input (`<input name="budget">`) comes back as its own key.
+- **Several questions on one page**: keep every option on `name="choice"` and tell the questions
+  apart by the value — checkboxes `value="cache:lru"`, `value="db:pg"` — not by a radio group per
+  question (`name="cache"`). People often pick and close the overlay instead of pressing Answer;
+  the closed page is answered from its draft, and a draft counts only if `choice` or `note` is
+  filled. Before the fix in `agterm-ask` itself, a page with only custom-named radios came back
+  `{"dismissed": true}` although every question was answered.
 
 Write it like a design review: what each option is, how it would actually look in this
 codebase, its cost, risk and reversibility, and a comparison table when there are 3 or more.
