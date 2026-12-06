@@ -396,6 +396,11 @@ class Run(object):
         def ready():
             screen = self.ag.text(p.agterm_id, p.pane, all_=False)
             if "trust this folder" in screen or "Do you trust" in screen:
+                # newer Claude Code puts the cursor on "No, exit": move it to "Yes" before confirming
+                cur = [ln for ln in screen.splitlines() if "❯" in ln and ("No" in ln or "Yes" in ln)]
+                if cur and "Yes" not in cur[-1]:
+                    self.ag.type(p.agterm_id, "\x1b[B", p.pane)
+                    return None
                 self.ag.type(p.agterm_id, "\r", p.pane)
                 return None
             s = self.by_cwd(p.cwd, "claude-code")
