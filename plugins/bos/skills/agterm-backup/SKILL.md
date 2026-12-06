@@ -111,6 +111,19 @@ repo's tooling" — leaves the shell at a `quote>` continuation with nothing run
 backtick would be command substitution rather than text. `test_resume_cmd.py` covers both; `test_v2.py` covers the `cd`, the journal rule, the
 headless filter and `--as-of`.
 
+## Forked sessions
+
+A pane made by `agterm-fork` runs `claude --resume <parent> --fork-session`: its argv names
+the PARENT, and its own id exists only in the hook's record. A fork that never got a prompt
+has that id but no transcript — claude writes it on the first message — so `--resume <fork
+id>` finds nothing. The hook therefore records the parent as `fork_of` (on the fork's own
+start event; a `/clear` or `/resume` in that pane drops it), `snap` fills it from the
+pane's argv for records written before that, and `restore` types `claude --resume <parent>
+--fork-session <flags>` for an unused fork instead of skipping it — marked `[unused fork of
+…]` in the plan. A fork that was used has its own transcript and is resumed like any other
+session. `snap --harvest` never takes the parent's id off a fork's scrollback, where the
+parent's history is replayed. `test_backup_fork.py` covers it.
+
 ## The resume prompt
 
 A resumed claude does not go straight back to work: for an old or large session it asks

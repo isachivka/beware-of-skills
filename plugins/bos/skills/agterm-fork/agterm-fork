@@ -11,6 +11,7 @@ Session ids come from the agterm-backup capture hook
 also carries the id in its argv, which is used as a fallback.
 """
 import argparse
+import glob
 import json
 import re
 import os
@@ -22,6 +23,7 @@ import time
 
 HOME = os.path.expanduser("~")
 LIVE_DIR = os.path.join(HOME, ".agterm-backup", "live")
+PROJECTS = os.path.join(HOME, ".claude", "projects")
 KEYMAP = os.path.join(HOME, ".config", "agterm", "keymap.conf")
 WRAPPER = os.path.join(HOME, ".local", "bin", "agterm-fork")
 SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -162,16 +164,42 @@ def fork_cmd(agent, sid, flags):
 
 def resume_id(argv):
     """The session id already on the command line: `claude --resume <id>` or
-    `codex resume|fork <id>`."""
+    `codex resume <id>`. A fork's own argv (`--resume <parent> --fork-session`,
+    `codex fork <parent>`) names the PARENT, not the session running in the pane, so
+    it yields nothing: forking or restarting from it would land in the parent."""
+    agent = os.path.basename(argv[0]) if argv else ""
+    if agent == "codex" and len(argv) > 1 and argv[1] == "fork":
+        return None
+    if agent != "codex" and "--fork-session" in argv:
+        return None
     for i, a in enumerate(argv):
-        if a in ("--resume", "-r", "resume", "fork") and i + 1 < len(argv):
+        if a in ("--resume", "-r", "resume") and i + 1 < len(argv):
             cand = argv[i + 1]
             if UUID_RE.match(cand):
                 return cand
     return None
 
 
-def live_id(pane_id, role, agent):
+def fork_parent(argv):
+    """The session a fork launch branches from (full argv), or None."""
+    agent = os.path.basename(argv[0]) if argv else ""
+    if agent == "codex":
+        if len(argv) > 2 and argv[1] == "fork" and UUID_RE.match(argv[2]):
+            return argv[2]
+        return None
+    if "--fork-session" not in argv:
+        return None
+    for i, a in enumerate(argv):
+        if a in ("--resume", "-r") and i + 1 < len(argv) and UUID_RE.match(argv[i + 1]):
+            return argv[i + 1]
+    return None
+
+
+def transcript_exists(sid):
+    return bool(sid) and bool(glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl")))
+
+
+def live_rec(pane_id, role, agent):
     """The hook's record for this pane, only if the same agent wrote it — a pane that
     ran claude yesterday and codex today must not fork the claude."""
     path = os.path.join(LIVE_DIR, "%s-%s.json" % (pane_id.upper(), role))
@@ -182,7 +210,26 @@ def live_id(pane_id, role, agent):
         return None
     if (rec.get("agent") or "claude") != agent:
         return None
-    return rec.get("claude_session_id")
+    return rec
+
+
+def live_id(pane_id, role, agent):
+    return (live_rec(pane_id, role, agent) or {}).get("claude_session_id")
+
+
+def source_id(pane_id, role, agent, argv):
+    """The session to fork from. Normally the pane's own; but a fork that never got a
+    prompt has no transcript yet (claude writes it on the first message), and a fork
+    the hook never saw has no id at all — both are the same history as their parent,
+    so the parent is forked instead."""
+    rec = live_rec(pane_id, role, agent) or {}
+    sid = rec.get("claude_session_id") or resume_id(argv)
+    parent = rec.get("fork_of") or (fork_parent(argv) if rec.get("source") in (None, "fork")
+                                    else None)
+    if parent and (not sid or (agent == "claude" and not transcript_exists(sid)
+                               and transcript_exists(parent))):
+        return parent
+    return sid
 
 
 def _answer_resume_prompt(sid, timeout=240, choice="2"):
@@ -226,7 +273,7 @@ def cmd_fork(args):
     if agent not in AGENTS:
         die("no claude or codex running in %s/%s — nothing to fork" % (pane_id[:8], role))
 
-    sid = live_id(pane_id, role, agent) or resume_id(argv)
+    sid = source_id(pane_id, role, agent, argv)
     if not sid:
         die("no %s session id for this pane.\n" % agent +
             "The agterm-backup capture hook is what records it — run "
