@@ -90,6 +90,15 @@ overrides or `--no-daemon` runs its own server and cannot receive messages.
 
 **Triggers:** `/bos:codex-peer`, "agree it with Codex", "ask the codex in the other pane".
 
+**Why a skill on top of `lar`:** Lararium only carries the messages. The skill holds the procedure
+every caller would otherwise repeat: start Codex on the daemon (no `-c`), the naming scheme, the
+first prompt that registers Codex and tells it its name, what to do when Codex is missing or
+unreachable, and the reply rule — Codex answers with its turn's last message, never with `send`,
+and Claude sends no "ok"/"thanks" — without which the two answer each other forever.
+
+**Used by:** `reels-plan` (reels), the flows `obs-investigate` / `bff-investigate` steps, and the
+`pdfworker-contribute` skill. Replaces the removed `peer-chat`.
+
 ### agterm-backup
 
 Reboot your Mac (for a macOS or [agterm](https://github.com/umputun/agterm) update) **without losing your running Claude Code sessions** — every one comes back **resumed** (`claude --resume <id>`) in its original pane.
