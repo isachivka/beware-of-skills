@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -47,6 +48,23 @@ _CHILD = (
     "from localmail import server\n"
     "sys.exit(server.run(sys.argv[2], log=True))\n"
 )
+
+
+class _StreamSlot(object):
+    """The one open stream of a session."""
+
+    def __init__(self, load: str, conn):
+        self.load = load
+        self.conn = conn
+        self.superseded = threading.Event()
+        self.done = threading.Event()
+
+    def supersede(self) -> None:
+        self.superseded.set()
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 class ServerError(Exception):
@@ -130,7 +148,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         app = self.server.app
         status = 500
-        self._unread = method == "POST"
+        self._unread = method == "POST" or (self.headers.get("Content-Length") or "0").strip() != "0"
         try:
             if self.listener == "tcp":
                 bad = guard.check(self.headers, app.port, app.token)
@@ -143,7 +161,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if status is None:  # streamed
                 status = 200
                 return
-            self._send(status, out)
+            self._send(status, out, close=self._unread)
         except HttpError as e:
             status = e.status
             self._send(e.status, e.body, close=self._unread)
@@ -160,6 +178,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
+            raise HttpError(400, "bad Content-Length")
+        if n < 0:
             raise HttpError(400, "bad Content-Length")
         if n > MAX_BODY:
             raise HttpError(413, "request body over %d bytes" % MAX_BODY)
@@ -274,7 +294,7 @@ class Server(object):
         self._stopping = threading.Event()
         self._stop_lock = threading.Lock()
         self._lock = threading.Lock()
-        self._streams: Dict[str, int] = {}
+        self._streams: Dict[str, "_StreamSlot"] = {}
         self._seq: Dict[str, Tuple[str, int]] = {}
         self._lock_fd: Optional[int] = None
         self._tcp = None
@@ -438,7 +458,7 @@ class Server(object):
         if listener == "unix" and path.startswith("/stream/"):
             if method != "GET":
                 raise HttpError(405, "use GET for %s" % path)
-            return self._stream(urllib.parse.unquote(path[len("/stream/"):]), handler)
+            return self._stream(urllib.parse.unquote(path[len("/stream/"):]), query, handler)
         table = self._tcp_routes if listener == "tcp" else self._unix_routes
         entry = table.get(path)
         if entry is None:
@@ -452,7 +472,7 @@ class Server(object):
 
     def streams_open(self, sid: str) -> int:
         with self._lock:
-            return self._streams.get(sid, 0)
+            return 1 if sid in self._streams else 0
 
     def _can_receive(self, s: Session) -> Optional[str]:
         if s.harness == "claude-code" and self.streams_open(s.id) == 0:
@@ -641,14 +661,27 @@ class Server(object):
 
     # ---- stream ------------------------------------------------------
 
-    def _stream(self, sid: str, h: _Handler):
+    def _stream(self, sid: str, query: dict, h: _Handler):
+        """One stream per session, bound to its current load; a newer one replaces the older."""
         s = self.registry.get(sid)
         if s is None or s.ended:
             raise HttpError(404, "unknown session id %s; register first" % sid)
+        load = query.get("load")
+        if not load:
+            raise HttpError(400, "stream needs ?load=<load_id>")
+        if load != s.load_id:
+            raise HttpError(409, "load %s is not the current load of session %s; register again" % (load, sid))
+        slot = _StreamSlot(load, h.connection)
         with self._lock:
-            self._streams[sid] = self._streams.get(sid, 0) + 1
+            old = self._streams.get(sid)
+            self._streams[sid] = slot
         try:
-            # items handed to an earlier stream but not reported: hand again, same ids (the module dedups)
+            if old is not None:
+                old.supersede()  # its connection is shut, so it receives nothing more
+                if not old.done.wait(STREAM_SLICE * 4 + 1):
+                    self.log("older stream for %s did not end in time", sid)
+                self.log("older stream for %s replaced", sid)
+            # items handed out but not reported (older stream, or before a restart): hand again, same ids
             for m in reversed(self.store.in_flight(sid)):
                 self.store.requeue_front(m)
             h.send_response(200)
@@ -657,19 +690,19 @@ class Server(object):
             h.send_header("Connection", "close")
             h.end_headers()
             h.close_connection = True
-            self.log("stream open for %s", sid)
+            self.log("stream open for %s (load %s)", sid, load)
             if not self._write(h, {"type": "ping"}):
                 return None, None
             last = time.monotonic()
-            while not self._stopping.is_set():
+            while not self._stopping.is_set() and not slot.superseded.is_set():
                 cur = self.registry.get(sid)
-                if cur is None or cur.ended:
+                if cur is None or cur.ended or cur.load_id != load:
                     break
                 m = self.store.next(sid, min(STREAM_SLICE, self.ping_interval))
                 if m is not None:
-                    if not self._write(h, self._item(m)):
+                    if slot.superseded.is_set() or not self._write(h, self._item(m)):
                         self.store.requeue_front(m)
-                        self.log("stream write failed for %s; message %s requeued", sid, m.id)
+                        self.log("stream for %s gone; message %s requeued", sid, m.id)
                         break
                     last = time.monotonic()
                     continue
@@ -679,9 +712,9 @@ class Server(object):
                     last = time.monotonic()
         finally:
             with self._lock:
-                self._streams[sid] -= 1
-                if not self._streams[sid]:
+                if self._streams.get(sid) is slot:
                     del self._streams[sid]
+            slot.done.set()
             self.log("stream closed for %s", sid)
         return None, None
 
@@ -711,6 +744,13 @@ class Server(object):
 def run(state_dir, log: bool = True, **kw) -> int:
     """Run the server in this process until stopped (signal or /shutdown). Exit status."""
     os.umask(0o077)
+    got = []
+
+    def on_signal(signum, frame):
+        got.append(signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_signal)
     srv = Server(state_dir, log=log, **kw)
     try:
         srv.start()
@@ -720,13 +760,6 @@ def run(state_dir, log: bool = True, **kw) -> int:
     except ServerError as e:
         sys.stderr.write("mailbox: %s\n" % e)
         return 1
-    got = []
-
-    def on_signal(signum, frame):
-        got.append(signum)
-
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, on_signal)
     while not srv.stopped.wait(0.2):
         if got:
             srv.stop()

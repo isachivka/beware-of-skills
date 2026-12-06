@@ -56,8 +56,8 @@ class InProcess(unittest.TestCase):
         self.assertEqual(st, 200, r)
         return r
 
-    def open_stream(self, sid):
-        s = client.stream(sid, state_dir=self.dir)
+    def open_stream(self, sid, load="L1"):
+        s = client.stream(sid, load, state_dir=self.dir)
         self.addCleanup(s.close)
         return s
 
@@ -256,19 +256,21 @@ class DeliveryTest(InProcess):
         self.assertEqual(self.srv.streams_open(B), 0)
 
     def test_failed_stream_write_requeues_front(self):
-        s = client.stream(B, state_dir=self.dir)
+        s = self.open_stream(B)
         self.assertEqual(next(s), {"type": "ping"})
-        s.close()
+        real = server.Server._write
+        self.srv._write = lambda h, item: False if item["type"] == "message" else real(h, item)
         r = client.call("POST", "/send", {"to": "beta", "text": "hello"}, state_dir=self.dir)
         self.assertTrue(wait_for(lambda: self.srv.streams_open(B) == 0, 3))
         m = self.srv.store.get(r["message_id"])
         self.assertEqual(m.state, "queued")
+        del self.srv._write
         s2 = self.open_stream(B)
         next(s2)
         self.assertEqual(next(s2)["id"], r["message_id"])
 
     def test_new_stream_rehands_in_flight(self):
-        s = client.stream(B, state_dir=self.dir)
+        s = client.stream(B, "L1", state_dir=self.dir)
         next(s)
         r = client.call("POST", "/send", {"to": "beta", "text": "hello"}, state_dir=self.dir)
         self.assertEqual(next(s)["id"], r["message_id"])
@@ -279,8 +281,51 @@ class DeliveryTest(InProcess):
 
     def test_stream_unknown_session_404(self):
         with self.assertRaises(ClientError) as cm:
-            next(client.stream("nope-nope-nope", state_dir=self.dir))
+            next(client.stream("nope-nope-nope", "L1", state_dir=self.dir))
         self.assertEqual(cm.exception.status, 404)
+
+    def test_stream_stale_or_missing_load_refused(self):
+        with self.assertRaises(ClientError) as cm:
+            client.stream(B, "L0", state_dir=self.dir)
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(self.srv.streams_open(B), 0)
+        with self.assertRaises(ClientError) as cm:
+            client.call("GET", "/stream/" + B, state_dir=self.dir)
+        self.assertEqual(cm.exception.status, 400)
+
+    def test_second_stream_replaces_first_delivered_once(self):
+        first = StreamReader(self.open_stream(B))
+        self.assertTrue(wait_for(lambda: first.items, 3))
+        second = StreamReader(self.open_stream(B))
+        self.assertTrue(wait_for(lambda: first.items[-1]["type"] == "closed", 3))
+        self.assertTrue(wait_for(lambda: second.items, 3))
+        self.assertEqual(self.srv.streams_open(B), 1)
+        r = client.call("POST", "/send", {"to": "beta", "text": "once"}, state_dir=self.dir)
+        self.assertTrue(wait_for(lambda: second.messages(), 3))
+        time.sleep(0.3)
+        self.assertEqual([m["id"] for m in second.messages()], [r["message_id"]])
+        self.assertEqual(first.messages(), [])
+
+    def test_in_flight_moves_to_the_replacing_stream_only(self):
+        first = self.open_stream(B)
+        next(first)
+        r = client.call("POST", "/send", {"to": "beta", "text": "moved"}, state_dir=self.dir)
+        self.assertEqual(next(first)["id"], r["message_id"])  # handed, not reported
+        reader = StreamReader(first)
+        second = StreamReader(self.open_stream(B))
+        self.assertTrue(wait_for(lambda: second.messages(), 3))
+        self.assertTrue(wait_for(lambda: reader.items and reader.items[-1]["type"] == "closed", 3))
+        self.assertEqual([m["id"] for m in second.messages()], [r["message_id"]])
+        self.assertEqual(reader.messages(), [])
+
+    def test_reregister_with_new_load_ends_old_stream(self):
+        reader = StreamReader(self.open_stream(B))
+        self.assertTrue(wait_for(lambda: reader.items, 3))
+        self.register(B, "/w/beta", load="L2")
+        self.assertTrue(wait_for(lambda: reader.items[-1]["type"] == "closed", 3))
+        self.assertEqual(self.srv.streams_open(B), 0)
+        s2 = self.open_stream(B, load="L2")
+        self.assertEqual(next(s2), {"type": "ping"})
 
 
 class PingTest(InProcess):
@@ -363,7 +408,7 @@ class RestartTest(unittest.TestCase):
         srv.start()
         tok = (d / "token").read_text().strip()
         tcp(srv.port, tok, "POST", "/m/register", reg_body(B, "/w/beta"))
-        s = client.stream(B, state_dir=d)
+        s = client.stream(B, "L1", state_dir=d)
         next(s)
         r = client.call("POST", "/send", {"to": "beta", "text": "survive"}, state_dir=d)
         self.assertEqual(next(s)["id"], r["message_id"])
@@ -376,7 +421,7 @@ class RestartTest(unittest.TestCase):
         st, _ = tcp(srv.port, tok, "POST", "/m/heartbeat", {"session_id": B, "load_id": "L1", "seq": 9})
         self.assertEqual(st, 404)
         self.assertEqual(tcp(srv.port, tok, "POST", "/m/register", reg_body(B, "/w/beta"))[0], 200)
-        reader = StreamReader(client.stream(B, state_dir=d))
+        reader = StreamReader(client.stream(B, "L1", state_dir=d))
         self.addCleanup(reader._it.close)
         self.assertTrue(wait_for(lambda: reader.messages(), 3))
         got = reader.messages()[0]

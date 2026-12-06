@@ -1,5 +1,6 @@
 """Guard of the TCP listener (Claude module routes) and its token."""
 import hmac
+import os
 import re
 import secrets
 from pathlib import Path
@@ -32,6 +33,7 @@ def load_or_create_token(state_dir: Path) -> str:
     except OSError:
         t = ""
     if _TOKEN_RE.match(t):
+        os.chmod(str(p), 0o600)
         return t
     t = secrets.token_hex(32)
     paths.atomic_write(p, (t + "\n").encode("ascii"))

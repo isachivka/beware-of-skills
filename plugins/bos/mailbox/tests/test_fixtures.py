@@ -1,6 +1,7 @@
 """Contract fixtures: every route example in fixtures/ runs against a live server, in this order."""
 import json
 import unittest
+import urllib.parse
 
 from localmail import client, server
 
@@ -97,7 +98,16 @@ class FixturesTest(unittest.TestCase):
                 label = "%s / %s" % (name, ex["title"])
                 path = ex.get("path", route)
                 if name == "stream":
-                    stream = client.stream(path.rsplit("/", 1)[1], state_dir=d)
+                    url = urllib.parse.urlsplit(path)
+                    sid = url.path.rsplit("/", 1)[1]
+                    load_id = dict(urllib.parse.parse_qsl(url.query)).get("load", "")
+                    if ex["status"] != 200:
+                        with self.assertRaises(client.ClientError) as cm:
+                            client.stream(sid, load_id, state_dir=d)
+                        self.assertEqual(cm.exception.status, ex["status"], label)
+                        self.assertIsNone(shape_diff(ex["response"], cm.exception.body), label)
+                        continue
+                    stream = client.stream(sid, load_id, state_dir=d)
                     self.addCleanup(stream.close)
                     stream_items = list(ex["items"])
                     self.assertIsNone(shape_diff(stream_items.pop(0), next(stream)), label)

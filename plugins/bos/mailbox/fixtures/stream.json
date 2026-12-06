@@ -1,10 +1,18 @@
 {
-  "route": "GET /stream/<session_id>",
+  "route": "GET /stream/<session_id>?load=<load_id>",
   "listener": "unix",
   "examples": [
     {
+      "title": "stale load: refused, no messages",
+      "path": "/stream/bbbbbbbb-0000-4000-8000-000000000002?load=load-b0",
+      "status": 409,
+      "response": {
+        "error": "load load-b0 is not the current load of session bbbbbbbb-0000-4000-8000-000000000002; register again"
+      }
+    },
+    {
       "title": "ping at once, then a message",
-      "path": "/stream/bbbbbbbb-0000-4000-8000-000000000002",
+      "path": "/stream/bbbbbbbb-0000-4000-8000-000000000002?load=load-b1",
       "status": 200,
       "items": [
         {
