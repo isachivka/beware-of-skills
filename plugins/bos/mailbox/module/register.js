@@ -683,6 +683,7 @@ function createMailbox($) {
     }
     if (reason === 'clear' || reason === 'resume') {
       lostRegistration() // the next heartbeat or prompt registers the new id
+      lastTitle = null // the new id's title comes from its own transcript
       pending.length = 0
       queue.length = 0
       turn = null

@@ -388,6 +388,20 @@ test('session.end clear: ends the old id and registers the new one at the next h
   assert.equal(host.children.at(-1).argv[2], 'S2')
 })
 
+test('after /clear the new id registers without the old conversation title', async () => {
+  const host = await started()
+  host.files.set(host.transcript, '{"type":"ai-title","aiTitle":"Fix Parser","sessionId":"S1"}\n')
+  await host.advance(5000)
+  assert.equal(host.server.of('/m/event').filter((r) => r.body.type === 'title').length, 1)
+  host.sessionId = 'S2'
+  host.transcript = '/home/me/.claude/projects/w/S2.jsonl'
+  await host.emit('session.end', { reason: 'clear', sessionId: 'S1' }, (e) => ({ sessionId: e.sessionId }))
+  await host.advance(5000)
+  const reg = host.server.of('/m/register').at(-1)
+  assert.equal(reg.body.session_id, 'S2')
+  assert.equal(reg.body.title, undefined)
+})
+
 test('session.end resume behaves like clear', async () => {
   const host = await started()
   host.sessionId = 'S3'
