@@ -436,16 +436,11 @@ class Run(object):
     def wait_codex_prompt(self, p: Pane, budget: Budget) -> None:
         def ready():
             screen = self.ag.text(p.agterm_id, p.pane, all_=False)
-            if "Update available" in screen and "Skip" in screen:
-                self.ag.type(p.agterm_id, "\x1b", p.pane)  # never update from the suite
+            key = codex_screen_key(screen)
+            if key is not None:
+                self.ag.type(p.agterm_id, key, p.pane)
                 return False
-            if "Hooks need review" in screen:
-                self.ag.type(p.agterm_id, "\x1b", p.pane)  # trusting hooks is the person's call
-                return False
-            if "trust the contents of this directory" in screen or "Do you trust" in screen:
-                self.ag.type(p.agterm_id, "\r", p.pane)
-                return False
-            return "OpenAI Codex" in screen and "›" in screen
+            return codex_screen_ready(screen)
 
         wait_until("%s (Codex) prompt" % p.label, ready, budget, timeout=60)
         time.sleep(1.0)
@@ -742,6 +737,23 @@ def sc_restart(r: Run, b: Budget, ev: List[str]) -> str:
         raise Failed("the server did not restart")
     r.exactly_once("the message at B", lambda: len(r.messages(bb, "mailbox", tok)), ev, b)
     return "delivered exactly once after the restart"
+
+
+def codex_screen_key(screen: str) -> Optional[str]:
+    """The key that dismisses a Codex startup dialog on this screen, or None when there is none."""
+    if "Update available" in screen and "Skip" in screen:
+        return "\x1b"  # never update from the suite
+    low = screen.lower()
+    if "need review before" in low or "trust all" in low or "hooks need review" in low:
+        return "\x1b"  # the hooks review: trusting hooks is the person's call, and "t" there trusts them all
+    if "trust the contents of this directory" in screen or "Do you trust" in screen:
+        return "\r"
+    return None
+
+
+def codex_screen_ready(screen: str) -> bool:
+    """Codex shows its prompt and no startup dialog (a dialog's list cursor is a "›" too)."""
+    return codex_screen_key(screen) is None and "OpenAI Codex" in screen and "›" in screen
 
 
 def sc_hooked_refused(r: Run, b: Budget, ev: List[str]) -> str:
