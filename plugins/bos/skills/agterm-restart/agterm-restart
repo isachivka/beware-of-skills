@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """agterm-restart — restart every Claude Code running in agterm, in place, resumed.
 
-For each pane running claude: Ctrl+C until claude exits, read the
-"claude --resume <id>" line it prints on exit, then type that resume back into
-the same pane with the original launch flags. Picks up a new binary, new
+For each pane running claude: type /restart at its prompt, as if typed by hand.
+Claude's built-in /restart saves the session and relaunches itself on the
+installed binary with the same launch flags, resumed. Picks up a new binary, new
 settings.json env, new MCP config — without losing any conversation.
+
+--hard is the old way, for a claude that has no /restart or refuses it: Ctrl+C
+until claude exits, read the "claude --resume <id>" line it prints, type that
+resume back with the original flags.
 """
 import argparse
 import importlib.machinery
@@ -35,6 +39,13 @@ RESUME_RE = re.compile(r"claude (?:--resume|-r) ([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[
 CTRL_C = "\x03"
 # claude's input line: the prompt glyph then a space, which it renders as a NBSP
 READY_RE = re.compile(r"^\u276f[ \xa0]", re.M)
+ESC = "\x1b"
+RULE_RE = re.compile(r"^\s*\u2500{10,}\s*$")
+# what /restart prints once the new process has the session back
+RESTARTED_RE = re.compile(r"Session resumed|Successfully (?:updated|downgraded) from")
+# what it (or an old claude without the command) prints instead of restarting
+REFUSED_RE = re.compile(r"^.*(?:Can't restart|Couldn't restart|Couldn't save|"
+                        r"/restart isn't available|Unknown (?:skill|command)).*$", re.M)
 
 
 def ctl(*args, check=True):
@@ -103,7 +114,7 @@ def collect(include_busy):
                     label = "%s / %s%s" % (ws.get("name") or "?", s.get("name") or s["id"][:8],
                                            "" if pane == "left" else " [split]")
                     if s["id"].upper() == me and pane == my_pane:
-                        skipped.append((label, "this session — restart it by hand"))
+                        skipped.append((label, "this session — type /restart in it"))
                     elif s.get("status") == "active" and s.get("statusPane", "left") == pane \
                             and not include_busy:
                         skipped.append((label, "busy (status active) — --busy to include"))
@@ -170,7 +181,110 @@ def answer_resume_prompts(started, timeout, choice):
         print("  %s: not at its prompt after %ds — check it" % (t["label"], timeout))
 
 
+def composer(text):
+    """The text in claude's input box (between the last two rules), or None when
+    the screen has no input box — claude is not at its prompt."""
+    lines = (text or "").rstrip().splitlines()
+    rules = [i for i, l in enumerate(lines) if RULE_RE.match(l)]
+    if len(rules) < 2:
+        return None
+    box = lines[rules[-2] + 1:rules[-1]]
+    if not box or not READY_RE.match(box[0]):
+        return None
+    body = "\n".join([box[0][2:], *box[1:]]).replace("\xa0", " ").strip()
+    # an empty box may show a dimmed suggestion
+    return "" if body.startswith('Try "') else body
+
+
+def tail(t, n=40):
+    return "\n".join(screen(t, 80).rstrip().splitlines()[-n:])
+
+
+def wait_ready(t, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        text = screen(t, 30)
+        # the input box stays on screen during a turn; the spinner line says it is running
+        if composer(text) is not None and "esc to interrupt" not in text:
+            return True
+        time.sleep(1)
+    return False
+
+
+def send_restart(t, busy):
+    """Type /restart into an idle claude. Returns None or why it was not sent."""
+    if busy:
+        type_into(t, ESC)
+        if not wait_ready(t, 15):
+            return "still busy after Esc"
+    box = composer(screen(t, 30))
+    if box is None:
+        return "not at its prompt"
+    if box:
+        return "unsent text in the input box — left alone"
+    t["before"] = tail(t)
+    type_into(t, "/restart")
+    time.sleep(0.6)
+    type_into(t, "\r")
+    return None
+
+
+def watch_restarts(sent, timeout, choice):
+    """Wait for each pane to come back: (how many did, [(label, why)] for the rest)."""
+    pending, failed, back = list(sent), [], 0
+    deadline = time.time() + timeout
+    while pending and time.time() < deadline:
+        time.sleep(2)
+        for t in list(pending):
+            now = tail(t)
+            if now == t["before"]:
+                continue
+            if "Resume full session as-is" in now and "Enter to confirm" in now:
+                if choice != "none":
+                    type_into(t, choice + "\n")
+                    print("  %s: answered the resume prompt with %s" % (t["label"], choice),
+                          flush=True)
+                continue
+            new = [l for l in REFUSED_RE.findall(now) if l not in t["before"]]
+            if new:
+                failed.append((t["label"], new[-1].strip()))
+                pending.remove(t)
+            # count, so an earlier restart's line still on screen does not pass for this one
+            elif len(RESTARTED_RE.findall(now)) > len(RESTARTED_RE.findall(t["before"])) \
+                    and composer(now) is not None:
+                print("  %s: back" % t["label"], flush=True)
+                pending.remove(t)
+                back += 1
+        if pending:
+            print("  %d still restarting…" % len(pending), flush=True)
+    failed += [(t["label"], "no sign of a restart after %ds — check it" % timeout)
+               for t in pending]
+    return back, failed
+
+
+def run_soft(args, targets, skipped):
+    sent, failed, back = [], [], 0
+    for t in targets:
+        why = send_restart(t, args.busy)
+        if why:
+            failed.append((t["label"], why))
+        else:
+            sent.append(t)
+            print("/restart  %s" % t["label"], flush=True)
+    if sent:
+        print("\nwaiting for them to come back…", flush=True)
+        back, more = watch_restarts(sent, args.answer_timeout, args.answer_choice)
+        failed += more
+    for label, why in failed:
+        print("FAILED  %s: %s" % (label, why))
+    if failed:
+        print("\n(--hard restarts a claude that has no /restart or refuses it)")
+    print("\nrestarted %d, skipped %d, failed %d" % (back, len(skipped), len(failed)))
+    return 1 if failed else 0
+
+
 def cmd_run(args):
+    # --busy reaches mid-turn panes; in the soft mode it interrupts them with Esc first
     targets, skipped = collect(args.busy)
     if args.match:
         targets = [t for t in targets if args.match.lower() in t["label"].lower()]
@@ -181,8 +295,13 @@ def cmd_run(args):
         return 0
     if args.dry_run:
         for t in targets:
+            if not args.hard:
+                print("would type /restart  %s" % t["label"])
+                continue
             print("would restart  %s\n    %s" % (t["label"], resume_cmd(t["argv"], "<id>").replace("'<id>'", "<id>")))
         return 0
+    if not args.hard:
+        return run_soft(args, targets, skipped)
 
     failed, started = [], []
     for t in targets:
@@ -275,11 +394,16 @@ def main():
     r.add_argument("--dry-run", action="store_true", help="list what would restart")
     r.add_argument("--busy", action="store_true",
                    help="also restart sessions whose status is active (interrupts the turn)")
+    r.add_argument("--hard", action="store_true",
+                   help="Ctrl+C claude and type `claude --resume <id> <flags>` instead of "
+                        "/restart (for a claude without /restart)")
     r.add_argument("--match", help="only sessions whose 'workspace / name' contains this")
     r.add_argument("--stop-timeout", type=int, default=20)
-    r.add_argument("--answer-timeout", type=int, default=240)
+    r.add_argument("--answer-timeout", type=int, default=240,
+                   help="seconds to wait for the sessions to come back")
     r.add_argument("--answer-choice", default="2",
-                   help="resume prompt: 2 = full session as-is (default), 1 = from summary, "
+                   help="resume prompt, if one shows: 2 = full session as-is (default), "
+                        "1 = from summary, "
                         "none = leave it")
     r.set_defaults(fn=cmd_run)
     i = sub.add_parser("install", help='add "Restart claude sessions" to the agterm palette')
