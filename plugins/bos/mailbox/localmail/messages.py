@@ -1,0 +1,230 @@
+"""Messages between sessions: reply rule, per-session queues, persistence."""
+import json
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from . import frames, paths
+from .registry import NotFound, Registry, Session
+
+KINDS = ("message", "reply")
+HISTORY = 1000
+
+
+class SendError(Exception):
+    """The user-facing reason a send failed."""
+
+
+@dataclass
+class Party:
+    id: Optional[str]
+    name: str
+    harness: str
+
+
+@dataclass
+class Message:
+    id: str
+    sender: Party
+    to_id: str
+    kind: str
+    text: str
+    state: str = "queued"
+    reason: Optional[str] = None
+
+    def to_json(self) -> dict:
+        return {
+            "id": self.id,
+            "sender": {"id": self.sender.id, "name": self.sender.name, "harness": self.sender.harness},
+            "to_id": self.to_id,
+            "kind": self.kind,
+            "text": self.text,
+            "state": self.state,
+            "reason": self.reason,
+        }
+
+    @staticmethod
+    def from_json(d: dict) -> "Message":
+        s = d["sender"]
+        state = d.get("state", "queued")
+        return Message(
+            id=d["id"],
+            sender=Party(s.get("id"), s["name"], s["harness"]),
+            to_id=d["to_id"],
+            kind=d["kind"],
+            text=d["text"],
+            state="queued" if state == "at-session" else state,
+            reason=d.get("reason"),
+        )
+
+
+def _key(party_id: Optional[str]) -> str:
+    return party_id if party_id is not None else "cli"
+
+
+class MessageStore:
+    def __init__(
+        self,
+        registry: Registry,
+        state_dir: Path,
+        can_receive: Optional[Callable[[Session], Optional[str]]] = None,
+    ):
+        self._reg = registry
+        self._dir = Path(state_dir) / "sessions"
+        self._can_receive = can_receive or (lambda s: None)
+        self._cond = threading.Condition()
+        self._queues: Dict[str, List[Message]] = {}
+        self._owed: Dict[Tuple[str, str], int] = {}
+        self._done: "OrderedDict[str, Message]" = OrderedDict()
+
+    # ---- persistence -------------------------------------------------
+
+    def _path(self, sid: str) -> Path:
+        return self._dir / (sid + ".json")
+
+    def _persist(self, sid: str) -> None:
+        owed = {k[1]: n for k, n in self._owed.items() if k[0] == sid and n > 0}
+        queue = self._queues.get(sid, [])
+        data = {"queue": [m.to_json() for m in queue], "owed": owed}
+        paths.atomic_write(self._path(sid), json.dumps(data, sort_keys=True).encode("utf-8"), fsync=True)
+
+    def load(self) -> None:
+        with self._cond:
+            self._queues, self._owed = {}, {}
+            if not self._dir.is_dir():
+                return
+            for p in sorted(self._dir.glob("*.json")):
+                d = paths.read_json(p, None)
+                if not isinstance(d, dict):
+                    continue
+                sid = p.stem
+                try:
+                    queue = [Message.from_json(x) for x in d.get("queue", [])]
+                    owed = {(sid, str(k)): int(n) for k, n in d.get("owed", {}).items() if int(n) > 0}
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+                if queue:
+                    self._queues[sid] = queue
+                self._owed.update(owed)
+            self._cond.notify_all()
+
+    def _finish(self, m: Message, state: str, reason: Optional[str]) -> None:
+        m.state, m.reason = state, reason
+        self._done[m.id] = m
+        while len(self._done) > HISTORY:
+            self._done.popitem(last=False)
+
+    # ---- sending -----------------------------------------------------
+
+    def send(self, sender: Party, to_ref: str, text: str, kind: str) -> Tuple[Message, Optional[str]]:
+        if kind not in KINDS:
+            raise SendError("kind must be message or reply")
+        if not text or not text.strip():
+            raise SendError("empty message text")
+        try:
+            target = self._reg.resolve(to_ref)
+        except NotFound as e:
+            raise SendError(str(e))
+        if sender.id is not None and sender.id == target.id:
+            raise SendError("cannot send a message to yourself")
+        if not self._reg.is_live(target):
+            live = ", ".join(sorted(s.name for s in self._reg.live()))
+            raise SendError("%s is offline; live sessions: %s" % (target.name, live))
+        if target.harness == "codex-hooked":
+            raise SendError(frames.HOOKED_REFUSAL.format(name=target.name))
+        why = self._can_receive(target)
+        if why:
+            raise SendError(why)
+        with self._cond:
+            if kind == "reply":
+                if sender.id is None or self._owed.get((sender.id, target.id), 0) <= 0:
+                    raise SendError("%s has not sent you a message awaiting a reply" % target.name)
+                self._owed[(sender.id, target.id)] -= 1
+                self._persist(sender.id)
+            else:
+                k = (target.id, _key(sender.id))
+                self._owed[k] = self._owed.get(k, 0) + 1
+            m = Message(uuid.uuid4().hex[:12], sender, target.id, kind, text)
+            self._queues.setdefault(target.id, []).append(m)
+            self._persist(target.id)
+            self._cond.notify_all()
+        note = None
+        if target.activity == "running":
+            note = frames.BUSY_NOTE.format(name=target.name)
+        elif target.activity == "waiting":
+            note = frames.WAITING_NOTE.format(name=target.name)
+        return m, note
+
+    # ---- consuming ---------------------------------------------------
+
+    def _head(self, sid: str) -> Optional[Message]:
+        for m in self._queues.get(sid, []):
+            if m.state == "queued":
+                return m
+        return None
+
+    def next(self, session_id: str, timeout: float) -> Optional[Message]:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while True:
+                m = self._head(session_id)
+                if m is not None:
+                    m.state = "at-session"
+                    self._persist(session_id)
+                    return m
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                self._cond.wait(left)
+
+    def requeue_front(self, msg: Message) -> None:
+        with self._cond:
+            q = self._queues.setdefault(msg.to_id, [])
+            q[:] = [m for m in q if m.id != msg.id]
+            msg.state, msg.reason = "queued", None
+            q.insert(0, msg)
+            self._persist(msg.to_id)
+            self._cond.notify_all()
+
+    def report(self, session_id: str, message_id: str, fate: str, reason: Optional[str] = None) -> None:
+        if fate not in ("taken", "refused", "held"):
+            raise SendError("fate must be taken, refused or held")
+        with self._cond:
+            q = self._queues.get(session_id, [])
+            m = next((x for x in q if x.id == message_id), None)
+            if m is None or fate == "held":
+                return
+            q.remove(m)
+            if not q:
+                del self._queues[session_id]
+            if fate == "refused":
+                k = (session_id, _key(m.sender.id))
+                if m.kind == "message" and self._owed.get(k, 0) > 0:
+                    self._owed[k] -= 1
+            self._finish(m, fate, reason if fate == "refused" else None)
+            self._persist(session_id)
+
+    def drop_for(self, session_id: str, reason: str) -> None:
+        with self._cond:
+            for m in self._queues.pop(session_id, []):
+                self._finish(m, "removed", reason)
+            for k in [k for k in self._owed if k[0] == session_id]:
+                del self._owed[k]
+            try:
+                self._path(session_id).unlink()
+            except OSError:
+                pass
+            self._cond.notify_all()
+
+    def get(self, message_id: str) -> Optional[Message]:
+        """A message by id, queued or finished (recent history only)."""
+        with self._cond:
+            for q in self._queues.values():
+                for m in q:
+                    if m.id == message_id:
+                        return m
+            return self._done.get(message_id)
