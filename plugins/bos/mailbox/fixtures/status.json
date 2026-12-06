@@ -1,0 +1,18 @@
+{
+  "route": "GET /status",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "status",
+      "status": 200,
+      "response": {
+        "pid": 4242,
+        "version": "0.1.0",
+        "protocol": 1,
+        "port": 53117,
+        "sessions": 2,
+        "started": 1796000000.0
+      }
+    }
+  ]
+}

@@ -1,0 +1,764 @@
+"""The per-user server: single instance, TCP (Claude module) and Unix socket listeners, routes, stream, tick."""
+import errno
+import fcntl
+import http.server
+import json
+import os
+import signal
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from . import MIN_PROTOCOL, PROTOCOL, VERSION, client, frames, guard, paths
+from .messages import Message, MessageStore, Party, SendError
+from .registry import NameRefused, NotFound, Registry, RegistryError, Session
+
+PING_INTERVAL = 10.0
+TICK_INTERVAL = 10.0
+LOCK_WAIT = 5.0
+DETACH_WAIT = 10.0
+MAX_BODY = 1 << 20
+LOG_CAP = 1 << 20
+STREAM_SLICE = 0.5
+IDLE_TIMEOUT = 120.0
+SUN_PATH_MAX = 103 if sys.platform == "darwin" else 107
+
+PKG_DIR = str(Path(__file__).resolve().parent.parent)
+MAILBOX_BIN = str(Path(PKG_DIR).parent / "bin" / "mailbox")
+
+RELOADED = "session reloaded before delivery"
+ENDED = "session ended before delivery"
+EVENT_ACTIVITY = {"turn-start": "running", "turn-end": "idle", "dialog-open": "waiting", "dialog-closed": "running"}
+EVENT_TYPES = tuple(EVENT_ACTIVITY) + ("title",)
+
+# Runs in its own session (setsid); forks once more so the server is no session leader and the
+# caller's child exits at once (nothing left to reap, no controlling terminal ever again).
+_CHILD = (
+    "import os, sys\n"
+    "if os.fork():\n"
+    "    os._exit(0)\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from localmail import server\n"
+    "sys.exit(server.run(sys.argv[2], log=True))\n"
+)
+
+
+class ServerError(Exception):
+    pass
+
+
+class AlreadyRunning(ServerError):
+    def __init__(self, pid):
+        super().__init__("already running (pid %s)" % pid)
+        self.pid = pid
+
+
+class HttpError(Exception):
+    def __init__(self, status: int, error: str, **extra):
+        super().__init__(error)
+        self.status = status
+        self.body = dict(error=error, **extra)
+
+
+# ---- log -------------------------------------------------------------
+
+
+class Log(object):
+    """Line log to daemon.log (truncated past LOG_CAP) or to stderr."""
+
+    def __init__(self, path: Optional[Path]):
+        self._lock = threading.Lock()
+        self._fd = None
+        self._closed = False
+        if path is not None:
+            self._fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+    def __call__(self, fmt: str, *args) -> None:
+        line = time.strftime("%Y-%m-%dT%H:%M:%S ") + (fmt % args if args else fmt) + "\n"
+        data = line.encode("utf-8", "replace")
+        with self._lock:
+            if self._closed:
+                return
+            if self._fd is None:
+                try:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                except (OSError, ValueError):
+                    pass
+                return
+            try:
+                if os.fstat(self._fd).st_size > LOG_CAP:
+                    os.ftruncate(self._fd, 0)
+                os.write(self._fd, data)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+
+
+# ---- HTTP plumbing -----------------------------------------------------
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = IDLE_TIMEOUT
+    listener = "?"
+
+    def log_message(self, fmt, *args):  # the app logs requests itself, never headers
+        pass
+
+    def address_string(self):
+        return self.listener
+
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+    def _dispatch(self, method: str) -> None:
+        app = self.server.app
+        status = 500
+        self._unread = method == "POST"
+        try:
+            if self.listener == "tcp":
+                bad = guard.check(self.headers, app.port, app.token)
+                if bad:
+                    raise HttpError(bad[0], bad[1])
+            body = self._body() if method == "POST" else None
+            url = urllib.parse.urlsplit(self.path)
+            query = dict(urllib.parse.parse_qsl(url.query))
+            status, out = app.route(self.listener, method, url.path, query, body, self)
+            if status is None:  # streamed
+                status = 200
+                return
+            self._send(status, out)
+        except HttpError as e:
+            status = e.status
+            self._send(e.status, e.body, close=self._unread)
+        except Exception:
+            app.log("error in %s %s:\n%s", method, self.path.split("?")[0], traceback.format_exc())
+            status = 500
+            self._send(500, {"error": "internal server error; see daemon.log"}, close=True)
+        finally:
+            app.log("%s %s %s %d", self.listener, method, self.path.split("?")[0], status)
+
+    def _body(self) -> dict:
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            raise HttpError(411, "send a Content-Length; chunked bodies are not accepted")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise HttpError(400, "bad Content-Length")
+        if n > MAX_BODY:
+            raise HttpError(413, "request body over %d bytes" % MAX_BODY)
+        raw = self.rfile.read(n) if n > 0 else b""
+        self._unread = False
+        if not raw:
+            return {}
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise HttpError(400, "body is not valid JSON")
+        if not isinstance(body, dict):
+            raise HttpError(400, "body must be a JSON object")
+        return body
+
+    def _send(self, status: int, body: Any, close: bool = False) -> None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            self.close_connection = True
+
+
+class _TcpHandler(_Handler):
+    listener = "tcp"
+
+
+class _UnixHandler(_Handler):
+    listener = "unix"
+
+
+class _TcpServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):  # skip getfqdn() of HTTPServer
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+# ---- request helpers ----------------------------------------------------
+
+
+def _str(body: dict, key: str, required: bool = True) -> Optional[str]:
+    v = body.get(key)
+    if v is None and not required:
+        return None
+    if not isinstance(v, str) or not v:
+        raise HttpError(400, "%s must be a non-empty string" % key)
+    return v
+
+
+def _int(body: dict, key: str) -> int:
+    v = body.get(key)
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise HttpError(400, "%s must be an integer" % key)
+    return v
+
+
+def _tags(body: dict) -> Dict[str, str]:
+    t = body.get("tags")
+    if not isinstance(t, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in t.items()):
+        raise HttpError(400, "tags must be an object of strings")
+    return t
+
+
+def _registry_call(fn, *args):
+    try:
+        return fn(*args)
+    except NameRefused as e:
+        raise HttpError(409, str(e))
+    except NotFound as e:
+        raise HttpError(404, str(e))
+    except RegistryError as e:
+        raise HttpError(400, str(e))
+
+
+# ---- the server ---------------------------------------------------------
+
+
+class Server(object):
+    def __init__(
+        self,
+        state_dir,
+        log: bool = True,
+        ping_interval: float = PING_INTERVAL,
+        tick_interval: float = TICK_INTERVAL,
+        lock_wait: float = LOCK_WAIT,
+    ):
+        self.dir = Path(state_dir)
+        self._log_to_file = log
+        self.ping_interval = ping_interval
+        self.tick_interval = tick_interval
+        self.lock_wait = lock_wait
+        self.log = Log(None)
+        self.port = 0
+        self.token = ""
+        self.registry: Optional[Registry] = None
+        self.store: Optional[MessageStore] = None
+        self.started_at = 0.0
+        self.stopped = threading.Event()
+        self._stopping = threading.Event()
+        self._stop_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._streams: Dict[str, int] = {}
+        self._seq: Dict[str, Tuple[str, int]] = {}
+        self._lock_fd: Optional[int] = None
+        self._tcp = None
+        self._unix = None
+        self._threads = []
+        self._started = False
+        self.sock_path = self.dir / "daemon.sock"
+        self._tcp_routes = {
+            "/m/register": ("POST", self._m_register),
+            "/m/heartbeat": ("POST", self._m_heartbeat),
+            "/m/event": ("POST", self._m_event),
+            "/m/delivery": ("POST", self._m_delivery),
+            "/m/send": ("POST", self._m_send),
+            "/m/name": ("POST", self._m_name),
+            "/m/tag": ("POST", self._m_tag),
+            "/m/sessions": ("GET", self._m_sessions),
+            "/m/end": ("POST", self._m_end),
+        }
+        self._unix_routes = {
+            "/status": ("GET", self._status),
+            "/sessions": ("GET", self._sessions),
+            "/send": ("POST", self._send),
+            "/name": ("POST", self._name),
+            "/tag": ("POST", self._tag),
+            "/shutdown": ("POST", self._shutdown),
+        }
+
+    # ---- start / stop ----------------------------------------------
+
+    def start(self) -> None:
+        n = len(os.fsencode(str(self.sock_path)))
+        if n > SUN_PATH_MAX:
+            raise ServerError(
+                "socket path too long (%d bytes, at most %d): %s; set MAILBOX_HOME to a shorter folder"
+                % (n, SUN_PATH_MAX, self.sock_path)
+            )
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._acquire_lock()
+        try:
+            if self._log_to_file:
+                self.log = Log(self.dir / "daemon.log")
+            self.log("starting mailbox %s (pid %d, protocol %d)", VERSION, os.getpid(), PROTOCOL)
+            self.token = guard.load_or_create_token(self.dir)
+            self.registry = Registry(self.dir)
+            self.store = MessageStore(self.registry, self.dir, can_receive=self._can_receive)
+            self.store.load()
+            self._bind()
+            self.started_at = time.time()
+            info = {"port": self.port, "pid": os.getpid(), "version": VERSION, "protocol": PROTOCOL}
+            paths.atomic_write(self.dir / "daemon.json", json.dumps(info).encode("utf-8"))
+        except BaseException:
+            self._close_listeners()
+            self._release_lock()
+            raise
+        self._started = True
+        serve = [lambda srv=srv: srv.serve_forever(poll_interval=0.1) for srv in (self._tcp, self._unix)]
+        for target in serve + [self._tick_loop]:
+            t = threading.Thread(target=target, daemon=True)
+            t.start()
+            self._threads.append(t)
+        self.log("listening on 127.0.0.1:%d and %s", self.port, self.sock_path)
+
+    def _acquire_lock(self) -> None:
+        fd = os.open(str(self.dir / "daemon.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + self.lock_wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fd = fd
+                return
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    os.close(fd)
+                    raise ServerError("cannot lock %s: %s" % (self.dir / "daemon.lock", e))
+            st = client.ping(self.dir, timeout=0.5)
+            if st is not None:
+                os.close(fd)
+                raise AlreadyRunning(st.get("pid"))
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise ServerError(
+                    "another process holds %s but does not answer on %s" % (self.dir / "daemon.lock", self.sock_path)
+                )
+            time.sleep(0.1)
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    def _bind(self) -> None:
+        try:
+            os.unlink(str(self.sock_path))  # stale: we hold the lock, so no live server owns it
+            self.log("removed stale socket %s", self.sock_path)
+        except FileNotFoundError:
+            pass
+        old = os.umask(0o177)
+        try:
+            self._unix = _UnixServer(str(self.sock_path), _UnixHandler)
+        finally:
+            os.umask(old)
+        os.chmod(str(self.sock_path), 0o600)
+        self._unix.app = self
+        self._tcp = _TcpServer(("127.0.0.1", 0), _TcpHandler)
+        self._tcp.app = self
+        self.port = self._tcp.server_address[1]
+
+    def _close_listeners(self) -> None:
+        for s in (self._tcp, self._unix):
+            if s is not None:
+                s.server_close()
+
+    def stop(self) -> None:
+        with self._stop_lock:
+            if not self._started or self.stopped.is_set():
+                return
+            self.log("stopping")
+            self._stopping.set()
+            for s in (self._tcp, self._unix):
+                s.shutdown()
+            self._close_listeners()
+            info = paths.read_json(self.dir / "daemon.json", {})
+            if isinstance(info, dict) and info.get("pid") == os.getpid():
+                try:
+                    os.unlink(str(self.dir / "daemon.json"))
+                except OSError:
+                    pass
+            try:
+                os.unlink(str(self.sock_path))
+            except OSError:
+                pass
+            self._release_lock()
+            self.log("stopped")
+            self.log.close()
+            self.stopped.set()
+
+    def _tick_loop(self) -> None:
+        while not self._stopping.wait(self.tick_interval):
+            try:
+                self.tick()
+            except Exception:
+                self.log("tick failed:\n%s", traceback.format_exc())
+
+    def tick(self) -> None:
+        before = [s.id for s in self.registry.all() if not s.ended]
+        self.registry.prune()
+        for sid in before:
+            s = self.registry.get(sid)
+            if s is None or s.ended:
+                self._ended(sid)
+
+    def _ended(self, sid: str) -> None:
+        self.store.drop_for(sid, ENDED)
+        with self._lock:
+            self._seq.pop(sid, None)
+        self.log("session %s ended", sid)
+
+    # ---- routing ---------------------------------------------------
+
+    def route(self, listener, method, path, query, body, handler):
+        if listener == "unix" and path.startswith("/stream/"):
+            if method != "GET":
+                raise HttpError(405, "use GET for %s" % path)
+            return self._stream(urllib.parse.unquote(path[len("/stream/"):]), handler)
+        table = self._tcp_routes if listener == "tcp" else self._unix_routes
+        entry = table.get(path)
+        if entry is None:
+            raise HttpError(404, "no such route: %s %s" % (method, path))
+        want, fn = entry
+        if method != want:
+            raise HttpError(405, "use %s for %s" % (want, path))
+        return 200, fn(body or {}, query)
+
+    # ---- shared ----------------------------------------------------
+
+    def streams_open(self, sid: str) -> int:
+        with self._lock:
+            return self._streams.get(sid, 0)
+
+    def _can_receive(self, s: Session) -> Optional[str]:
+        if s.harness == "claude-code" and self.streams_open(s.id) == 0:
+            return frames.NO_STREAM.format(name=s.name)
+        return None
+
+    def _view(self, s: Session) -> dict:
+        return {
+            "id": s.id,
+            "short": s.short,
+            "name": s.name,
+            "aliases": list(s.aliases),
+            "harness": s.harness,
+            "cwd": s.cwd,
+            "branch": s.branch,
+            "tags": dict(s.tags),
+            "title": s.title,
+            "activity": s.activity,
+            "live": self.registry.is_live(s),
+        }
+
+    def _session_list(self) -> dict:
+        ss = sorted((s for s in self.registry.all() if not s.ended), key=lambda s: s.name)
+        return {"sessions": [self._view(s) for s in ss]}
+
+    def _do_send(self, sender: Party, body: dict, kind: str) -> dict:
+        to = _str(body, "to")
+        text = body.get("text")
+        if not isinstance(text, str):
+            raise HttpError(400, "text must be a string")
+        try:
+            m, note = self.store.send(sender, to, text, kind)
+        except SendError as e:
+            raise HttpError(400, str(e))
+        out = {"message_id": m.id}
+        if note:
+            out["note"] = note
+        return out
+
+    # ---- module routes (TCP) -----------------------------------------
+
+    def _module_session(self, body: dict) -> Session:
+        sid = _str(body, "session_id")
+        s = self.registry.get(sid)
+        if s is None or s.ended:
+            raise HttpError(404, "unknown session id %s; register again" % sid)
+        self.registry.touch(sid)
+        return s
+
+    def _module_version(self, version: Optional[str]) -> None:
+        """The one place registration looks at the module's version (re-exec on a newer one: Task 10)."""
+        return None
+
+    def _m_register(self, b, q):
+        sid = _str(b, "session_id")
+        cwd = _str(b, "cwd")
+        load = _str(b, "load_id")
+        harness = b.get("harness", "claude-code")
+        if harness != "claude-code":
+            raise HttpError(400, "harness must be claude-code on this route")
+        title = _str(b, "title", required=False)
+        proto = _int(b, "protocol")
+        if proto > PROTOCOL:
+            raise HttpError(
+                409,
+                "protocol %d is newer than this server supports (%d); register with %d" % (proto, PROTOCOL, PROTOCOL),
+                max_protocol=PROTOCOL,
+            )
+        if proto < MIN_PROTOCOL:
+            raise HttpError(
+                409,
+                "protocol %d is older than this server supports (%d..%d)" % (proto, MIN_PROTOCOL, PROTOCOL),
+                max_protocol=PROTOCOL,
+                min_protocol=MIN_PROTOCOL,
+            )
+        self._module_version(b.get("module_version"))
+        with self._lock:
+            old = self.registry.get(sid)
+            if old is not None and old.load_id is not None and old.load_id != load:
+                for m in self.store.in_flight(sid):
+                    self.store.report(sid, m.id, "refused", RELOADED)
+                    self.log("message %s to %s refused: %s", m.id, sid, RELOADED)
+            s = _registry_call(self.registry.register, sid, harness, cwd, load, title)
+            self._seq[sid] = (load, 0)
+        self.log("registered %s as %s (load %s)", sid, s.name, load)
+        return {"name": s.name, "mailbox_bin": MAILBOX_BIN, "protocol": proto, "server_version": VERSION}
+
+    def _m_heartbeat(self, b, q):
+        s = self._module_session(b)
+        if _str(b, "load_id") != s.load_id:
+            raise HttpError(409, "session %s is registered by another load" % s.id)
+        return {}
+
+    def _m_event(self, b, q):
+        s = self._module_session(b)
+        load = _str(b, "load_id")
+        seq = _int(b, "seq")
+        typ = _str(b, "type")
+        if typ not in EVENT_TYPES:
+            raise HttpError(400, "type must be one of %s" % ", ".join(EVENT_TYPES))
+        title = _str(b, "title") if typ == "title" else None
+        with self._lock:
+            last_load, last = self._seq.get(s.id, (None, 0))
+            if load != s.load_id or (load == last_load and seq <= last):
+                return {"dropped": True}
+            self._seq[s.id] = (load, seq)
+        if typ == "title":
+            _registry_call(self.registry.set_title, s.id, title)
+        else:
+            self.registry.set_activity(s.id, EVENT_ACTIVITY[typ])
+        return {}
+
+    def _m_delivery(self, b, q):
+        s = self._module_session(b)
+        mid = _str(b, "message_id")
+        fate = _str(b, "fate")
+        reason = _str(b, "reason", required=False)
+        try:
+            self.store.report(s.id, mid, fate, reason)
+        except SendError as e:
+            raise HttpError(400, str(e))
+        return {}
+
+    def _m_send(self, b, q):
+        s = self._module_session(b)
+        kind = b.get("kind", "message")
+        return self._do_send(Party(s.id, s.name, s.harness), b, kind)
+
+    def _m_name(self, b, q):
+        s = self._module_session(b)
+        ref = _str(b, "ref", required=False) or s.id
+        r = _registry_call(self.registry.rename, ref, _str(b, "name"))
+        return {"name": r.name}
+
+    def _m_tag(self, b, q):
+        s = self._module_session(b)
+        ref = _str(b, "ref", required=False) or s.id
+        r = _registry_call(self.registry.tag, ref, _tags(b))
+        return {"name": r.name, "tags": dict(r.tags)}
+
+    def _m_sessions(self, b, q):
+        sid = q.get("session_id")
+        if sid and self.registry.get(sid) is not None:
+            self.registry.touch(sid)
+        return self._session_list()
+
+    def _m_end(self, b, q):
+        sid = _str(b, "session_id")
+        _registry_call(self.registry.end, sid)
+        self._ended(sid)
+        return {}
+
+    # ---- CLI routes (Unix socket) --------------------------------------
+
+    def _status(self, b, q):
+        return {
+            "pid": os.getpid(),
+            "version": VERSION,
+            "protocol": PROTOCOL,
+            "port": self.port,
+            "sessions": len(self.registry.live()),
+            "started": self.started_at,
+        }
+
+    def _sessions(self, b, q):
+        return self._session_list()
+
+    def _send(self, b, q):
+        return self._do_send(Party(None, "mailbox", "cli"), b, "message")
+
+    def _name(self, b, q):
+        r = _registry_call(self.registry.rename, _str(b, "ref"), _str(b, "name"))
+        return {"name": r.name}
+
+    def _tag(self, b, q):
+        r = _registry_call(self.registry.tag, _str(b, "ref"), _tags(b))
+        return {"name": r.name, "tags": dict(r.tags)}
+
+    def _shutdown(self, b, q):
+        def later():
+            time.sleep(0.1)  # let the answer go out first
+            self.stop()
+
+        threading.Thread(target=later, daemon=True).start()
+        return {}
+
+    # ---- stream ------------------------------------------------------
+
+    def _stream(self, sid: str, h: _Handler):
+        s = self.registry.get(sid)
+        if s is None or s.ended:
+            raise HttpError(404, "unknown session id %s; register first" % sid)
+        with self._lock:
+            self._streams[sid] = self._streams.get(sid, 0) + 1
+        try:
+            # items handed to an earlier stream but not reported: hand again, same ids (the module dedups)
+            for m in reversed(self.store.in_flight(sid)):
+                self.store.requeue_front(m)
+            h.send_response(200)
+            h.send_header("Content-Type", "application/x-ndjson")
+            h.send_header("Cache-Control", "no-store")
+            h.send_header("Connection", "close")
+            h.end_headers()
+            h.close_connection = True
+            self.log("stream open for %s", sid)
+            if not self._write(h, {"type": "ping"}):
+                return None, None
+            last = time.monotonic()
+            while not self._stopping.is_set():
+                cur = self.registry.get(sid)
+                if cur is None or cur.ended:
+                    break
+                m = self.store.next(sid, min(STREAM_SLICE, self.ping_interval))
+                if m is not None:
+                    if not self._write(h, self._item(m)):
+                        self.store.requeue_front(m)
+                        self.log("stream write failed for %s; message %s requeued", sid, m.id)
+                        break
+                    last = time.monotonic()
+                    continue
+                if time.monotonic() - last >= self.ping_interval:
+                    if not self._write(h, {"type": "ping"}):
+                        break
+                    last = time.monotonic()
+        finally:
+            with self._lock:
+                self._streams[sid] -= 1
+                if not self._streams[sid]:
+                    del self._streams[sid]
+            self.log("stream closed for %s", sid)
+        return None, None
+
+    @staticmethod
+    def _item(m: Message) -> dict:
+        return {
+            "type": "message",
+            "id": m.id,
+            "kind": m.kind,
+            "from": {"name": m.sender.name, "harness": m.sender.harness},
+            "text": m.text,
+        }
+
+    @staticmethod
+    def _write(h: _Handler, item: dict) -> bool:
+        try:
+            h.wfile.write((json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8"))
+            h.wfile.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+
+# ---- process entry points ---------------------------------------------------
+
+
+def run(state_dir, log: bool = True, **kw) -> int:
+    """Run the server in this process until stopped (signal or /shutdown). Exit status."""
+    os.umask(0o077)
+    srv = Server(state_dir, log=log, **kw)
+    try:
+        srv.start()
+    except AlreadyRunning as e:
+        sys.stderr.write("mailbox: %s\n" % e)
+        return 0
+    except ServerError as e:
+        sys.stderr.write("mailbox: %s\n" % e)
+        return 1
+    got = []
+
+    def on_signal(signum, frame):
+        got.append(signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+    while not srv.stopped.wait(0.2):
+        if got:
+            srv.stop()
+    return 0
+
+
+def detach(state_dir) -> int:
+    """Start the server detached (own session, stdio to null, stderr to the log); pid of the one answering."""
+    d = Path(state_dir)
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    errfd = os.open(str(d / "daemon.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _CHILD, PKG_DIR, str(d)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=errfd,
+            cwd=str(Path.home()),
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        os.close(errfd)
+    proc.wait()  # the intermediate child exits right after its fork
+    deadline = time.monotonic() + DETACH_WAIT
+    while time.monotonic() < deadline:
+        st = client.ping(d, timeout=0.5)
+        if st is not None:
+            return int(st["pid"])
+        time.sleep(0.05)
+    raise ServerError("mailbox server did not answer within %d s; see %s" % (DETACH_WAIT, d / "daemon.log"))
+
+
+if __name__ == "__main__":
+    sys.exit(run(paths.state_dir(), log=True))

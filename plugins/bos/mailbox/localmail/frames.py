@@ -4,6 +4,7 @@ EMPTY_ANSWER = "(the turn ended without an answer text)"
 MERGED_NOTICE = "(merged with other input; no automatic reply — ask again)"
 BUSY_NOTE = "queued: {name} is in the middle of a turn; it gets the message when the turn ends"
 WAITING_NOTE = "queued: {name} is waiting on a dialog; it gets the message once the dialog is answered"
+NO_STREAM = "{name} has no message stream open; send again in a moment"
 HOOKED_REFUSAL = (
     "{name} is a Codex running its own server in its terminal; messages cannot reach it. "
     "Start it on the shared daemon (no -c flags) to receive."

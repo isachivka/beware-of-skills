@@ -205,6 +205,11 @@ class Registry:
             raise NotFound("unknown session id %s; live sessions: %s" % (id, self._live_names()))
         return s
 
+    def get(self, id: str) -> Optional[Session]:
+        """The session with exactly this id, or None."""
+        with self._lock:
+            return self._sessions.get(id)
+
     def touch(self, id: str) -> None:
         with self._lock:
             s = self._get(id)

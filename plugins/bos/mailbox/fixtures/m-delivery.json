@@ -1,0 +1,31 @@
+{
+  "route": "POST /m/delivery",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "taken",
+      "request": {
+        "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "load_id": "load-b1",
+        "seq": 1,
+        "message_id": "$message_id",
+        "fate": "taken"
+      },
+      "status": 200,
+      "response": {}
+    },
+    {
+      "title": "refused, with reason",
+      "request": {
+        "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "load_id": "load-b1",
+        "seq": 2,
+        "message_id": "000000000000",
+        "fate": "refused",
+        "reason": "prompt refused by Claude Code"
+      },
+      "status": 200,
+      "response": {}
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "route": "POST /m/end",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "end",
+      "request": {
+        "session_id": "bbbbbbbb-0000-4000-8000-000000000002"
+      },
+      "status": 200,
+      "response": {}
+    }
+  ]
+}

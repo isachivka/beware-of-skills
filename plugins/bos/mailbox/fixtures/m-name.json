@@ -1,0 +1,28 @@
+{
+  "route": "POST /m/name",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "rename self",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "name": "reviewer"
+      },
+      "status": 200,
+      "response": {
+        "name": "reviewer"
+      }
+    },
+    {
+      "title": "refused",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "name": "two words"
+      },
+      "status": 409,
+      "response": {
+        "error": "cannot rename to 'two words': no whitespace"
+      }
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "route": "POST /send",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "from the CLI",
+      "request": {
+        "to": "beta",
+        "text": "build is green"
+      },
+      "status": 200,
+      "response": {
+        "message_id": "8a1b2c3d4e5f"
+      }
+    },
+    {
+      "title": "empty text",
+      "request": {
+        "to": "beta",
+        "text": "  "
+      },
+      "status": 400,
+      "response": {
+        "error": "empty message text"
+      }
+    }
+  ]
+}

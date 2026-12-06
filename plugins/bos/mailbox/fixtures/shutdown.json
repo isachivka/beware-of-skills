@@ -1,0 +1,12 @@
+{
+  "route": "POST /shutdown",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "stop the server",
+      "request": {},
+      "status": 200,
+      "response": {}
+    }
+  ]
+}

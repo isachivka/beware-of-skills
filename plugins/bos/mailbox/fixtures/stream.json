@@ -1,0 +1,26 @@
+{
+  "route": "GET /stream/<session_id>",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "ping at once, then a message",
+      "path": "/stream/bbbbbbbb-0000-4000-8000-000000000002",
+      "status": 200,
+      "items": [
+        {
+          "type": "ping"
+        },
+        {
+          "type": "message",
+          "id": "3f9c2a7b1d0e",
+          "kind": "message",
+          "from": {
+            "name": "alpha",
+            "harness": "claude-code"
+          },
+          "text": "can you review the parser?"
+        }
+      ]
+    }
+  ]
+}

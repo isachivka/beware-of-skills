@@ -1,0 +1,59 @@
+{
+  "route": "POST /m/register",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "register",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "harness": "claude-code",
+        "cwd": "/w/alpha",
+        "module_version": "0.1.0",
+        "protocol": 1,
+        "load_id": "load-a1",
+        "title": "alpha"
+      },
+      "status": 200,
+      "response": {
+        "name": "alpha",
+        "mailbox_bin": "/Users/me/.claude/plugins/cache/bos/plugins/bos/bin/mailbox",
+        "protocol": 1,
+        "server_version": "0.1.0"
+      }
+    },
+    {
+      "title": "second session",
+      "request": {
+        "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "harness": "claude-code",
+        "cwd": "/w/beta",
+        "module_version": "0.1.0",
+        "protocol": 1,
+        "load_id": "load-b1"
+      },
+      "status": 200,
+      "response": {
+        "name": "beta",
+        "mailbox_bin": "/Users/me/.claude/plugins/cache/bos/plugins/bos/bin/mailbox",
+        "protocol": 1,
+        "server_version": "0.1.0"
+      }
+    },
+    {
+      "title": "module newer than the server",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "harness": "claude-code",
+        "cwd": "/w/alpha",
+        "module_version": "0.1.0",
+        "protocol": 99,
+        "load_id": "load-a1"
+      },
+      "status": 409,
+      "response": {
+        "error": "protocol 99 is newer than this server supports (1); register with 1",
+        "max_protocol": 1
+      }
+    }
+  ]
+}

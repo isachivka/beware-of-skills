@@ -1,0 +1,29 @@
+{
+  "route": "GET /m/sessions",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "sessions",
+      "status": 200,
+      "response": {
+        "sessions": [
+          {
+            "id": "aaaaaaaa-0000-4000-8000-000000000001",
+            "short": "abcde",
+            "name": "alpha",
+            "aliases": [],
+            "harness": "claude-code",
+            "cwd": "/w/alpha",
+            "branch": null,
+            "tags": {
+              "team": "jsf"
+            },
+            "title": "Alpha",
+            "activity": "idle",
+            "live": true
+          }
+        ]
+      }
+    }
+  ]
+}

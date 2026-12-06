@@ -181,6 +181,11 @@ class MessageStore:
                     return None
                 self._cond.wait(left)
 
+    def in_flight(self, session_id: str) -> List[Message]:
+        """Items handed to the session (at-session) and not yet reported, in queue order."""
+        with self._cond:
+            return [m for m in self._queues.get(session_id, []) if m.state == "at-session"]
+
     def requeue_front(self, msg: Message) -> None:
         with self._cond:
             q = self._queues.setdefault(msg.to_id, [])
