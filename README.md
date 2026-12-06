@@ -10,7 +10,7 @@ and Codex CLI.
 | Skill                             | One line                                                                                     |
 | --------------------------------- | -------------------------------------------------------------------------------------------- |
 | [agent-pm](#agent-pm)             | Claude as a manager that only delegates: a fleet of worker sessions, briefs, gates, recovery  |
-| [local-mailbox](#local-mailbox)   | Messages between Claude Code and Codex sessions on this Mac, with names, replies and `mailbox doctor` |
+| [local-mailbox](#local-mailbox)   | Messages between Claude Code and Codex sessions on this Mac, with names and replies          |
 | [codex-peer](#codex-peer)         | Ask the Codex in the other pane of an agterm split, through the local mailbox                 |
 | [agterm-backup](#agterm-backup)   | Reboot the Mac, get every running Claude/Codex session back resumed in its pane              |
 | [agterm-fork](#agterm-fork)       | Fork a live session into a sibling with the whole conversation                               |
@@ -65,7 +65,8 @@ clone, re-run `codex plugin add bos@beware-of-skills` and start a new thread to 
 The `bos` plugin ships the `mailbox` command (on `PATH` in Claude Code sessions). Install:
 
 ```
-mailbox setup            # Claude Code: hooks and MCP tools
+mailbox setup            # install the `mailbox` wrapper into ~/.local/bin
+mailbox setup claude-code  # check the bos plugin is installed (the Claude module ships inside bos)
 mailbox setup codex      # Codex: hooks and the MCP server `mailbox`
 mailbox autostart on     # start the server at login
 mailbox doctor           # check everything

@@ -26,14 +26,14 @@ one Mac use the mailbox.
 | rename this session | `mcp__bos__mailbox_name` | `name {name}` | `mailbox name <ref> <new>` |
 | tags | `mcp__bos__mailbox_tag` | `tag {tags}` | `mailbox tag <ref> k=v ...` |
 
-Also: `mailbox status`, `mailbox doctor`, `mailbox setup [codex|claude-code] [--remove]`,
+The name and tag tools also take an optional `ref` (another session). Also: `mailbox status`, `mailbox doctor`, `mailbox setup [codex|claude-code] [--remove]`,
 `mailbox autostart on|off`, `mailbox daemon`, `mailbox selftest [--live [--dev] [--keep] [--only …]]`.
 
 ## Names
 
 A session has a name (one word, up to 64 characters) that others use in `send`. By default it follows
 the session title; set your own with the name tool when a peer must find you by a known name
-(`peer-<id>-claude`). Take the exact names from `sessions` / `mailbox ls`, never guess them.
+(`peer-<id>-claude`). A name containing `@`, `:`, `/` or whitespace, or one already taken, is refused. Take the exact names from `sessions` / `mailbox ls`, never guess them.
 
 ## Receiving and answering
 
@@ -68,6 +68,8 @@ but cannot receive.
    to fix.
 2. `mailbox ls -l` shows each session, its harness and activity; a missing or `codex-hooked` peer
    explains most failures.
-3. Not set up: `mailbox setup` (Claude Code), `mailbox setup codex`, `mailbox autostart on` (server
-   comes up at login).
+3. Not set up: `mailbox setup` installs the `mailbox` wrapper into `~/.local/bin`; `mailbox setup claude-code`
+   only checks that the bos plugin is installed (the Claude module ships inside bos, nothing to configure);
+   `mailbox setup codex` writes the Codex hooks and the MCP server `mailbox`; `mailbox autostart on`
+   starts the server at login.
 4. Server down: `mailbox status`; `mailbox daemon --detach` starts it.
