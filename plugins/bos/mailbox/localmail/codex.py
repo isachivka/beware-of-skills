@@ -23,6 +23,7 @@ HARNESS = "codex"
 CLIENT_PREFIX = "mailbox-message-"
 CLIENT_INFO = {"name": "mailbox", "title": "Local mailbox", "version": VERSION}
 ENDED = "session ended before delivery"
+TURN_UNFINISHED = "the Codex turn ended without completing"
 CALL_TIMEOUT = 30.0
 CLOSED_QUIET = 2.0  # polls after thread/closed that may still list the thread
 
@@ -160,6 +161,7 @@ class _Delivery(object):
         self.taken = False
         self.done = False
         self.answered = False
+        self.detached = False  # its turn outlived turn_timeout: the worker moved on, the notification path replies
 
 
 class _Thread(object):
@@ -221,6 +223,7 @@ class CodexAdapter(object):
         self._kick = threading.Event()
         self._stopped = threading.Event()
         self._workers: List[threading.Thread] = []
+        self._late: List[tuple] = []  # (thread, delivery) of detached deliveries whose turn ended: reply outside the lock
 
     # ---- public --------------------------------------------------------
 
@@ -432,6 +435,7 @@ class CodexAdapter(object):
             for tid in late:
                 self._turn_done(ts, tid)
             self._cond.notify_all()
+        self._flush_late()
         return r
 
     def _follow(self, conn: _Conn, ts: _Thread) -> None:
@@ -488,7 +492,13 @@ class CodexAdapter(object):
             ts.gone = True
             self._closed[tid] = self.clock()
             followed = ts.followed
+            orphans = [d for d in ts.deliveries.values() if d.detached and not d.done]
+            for d in orphans:
+                ts.deliveries.pop(d.cid, None)
             self._cond.notify_all()
+        for d in orphans:
+            self.log("codex: turn for message %s on %s never completed: %s", d.msg.id, tid, why)
+            self.store.notify_undelivered(d.msg, TURN_UNFINISHED)
         if followed:
             try:
                 self.reg.end(tid)
@@ -561,6 +571,7 @@ class CodexAdapter(object):
                 if ts is not None and p.get("turnId") and isinstance(p.get("item"), dict):
                     self._ingest_items(ts, p["turnId"], [p["item"]], started=method == "item/started")
             self._cond.notify_all()
+        self._flush_late()
         if end is not None:
             self._end(end, "thread/closed")
 
@@ -612,6 +623,8 @@ class CodexAdapter(object):
         mine = False
         for d in ts.deliveries.values():
             if d.turn_id == turn_id:
+                if d.detached and not d.done:
+                    self._late.append((ts, d))
                 d.done = True
                 mine = True
         if not mine:
@@ -799,22 +812,50 @@ class CodexAdapter(object):
                     if left <= 0:
                         break
                     self._cond.wait(min(left, 0.5))
-                if not d.done:
-                    if not ts.gone and not self._stopped.is_set():
-                        self.log("codex: turn for message %s on %s did not end in time; no reply", m.id, ts.id)
+                done, gone = d.done, ts.gone
+                if not done and not gone and not self._stopped.is_set():
+                    # a long turn: free the worker for the next item; the turn's end still sends the reply
+                    d.detached = True
+                    self.log("codex: turn for message %s on %s still running after %.0f s; replying when it ends",
+                             m.id, ts.id, self.turn_timeout)
                     return
-                turn = ts.turns.get(d.turn_id) or _Turn()
-                merged = any(u[1] != d.cid for u in turn.users)
-                text = frames.MERGED_NOTICE if merged else turn.answer()
-                answered = d.answered
-            self._reply(ts, m, text, answered)
+            if not done:
+                if gone:
+                    self.store.notify_undelivered(m, TURN_UNFINISHED)
+                return
+            self._answer(ts, d)
         finally:
+            if not d.detached:
+                self._forget(ts, d)
+
+    def _answer(self, ts: _Thread, d: _Delivery) -> None:
+        """The reply for a delivery whose turn ended."""
+        with self._cond:
+            turn = ts.turns.get(d.turn_id) or _Turn()
+            merged = any(u[1] != d.cid for u in turn.users)
+            text = frames.MERGED_NOTICE if merged else turn.answer()
+            answered = d.answered
+        self._reply(ts, d.msg, text, answered)
+
+    def _forget(self, ts: _Thread, d: _Delivery) -> None:
+        with self._cond:
+            ts.deliveries.pop(d.cid, None)
+            if d.turn_id is not None and not any(x.turn_id == d.turn_id for x in ts.deliveries.values()):
+                t = ts.turns.get(d.turn_id)
+                if t is not None and t.done:
+                    del ts.turns[d.turn_id]
+
+    def _flush_late(self) -> None:
+        """Reply for detached deliveries whose turn has ended (never under the lock)."""
+        while True:
             with self._cond:
-                ts.deliveries.pop(d.cid, None)
-                if d.turn_id is not None and not any(x.turn_id == d.turn_id for x in ts.deliveries.values()):
-                    t = ts.turns.get(d.turn_id)
-                    if t is not None and t.done:
-                        del ts.turns[d.turn_id]
+                if not self._late:
+                    return
+                ts, d = self._late.pop(0)
+            try:
+                self._answer(ts, d)
+            finally:
+                self._forget(ts, d)
 
     def _reply(self, ts: _Thread, m: Message, text: str, answered: bool) -> None:
         if m.kind == "reply" or m.sender.id is None or answered:

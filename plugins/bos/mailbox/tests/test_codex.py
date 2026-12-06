@@ -352,16 +352,73 @@ class Errors(Base):
     def test_turn_timeout_frees_the_queue(self):
         tid = self.follow()
         self.ad.turn_timeout = 0.3
-        self.fake.on_turn_start = None  # the turn never ends
+        self.fake.on_turn_start = None  # the turn runs past the timeout
         m1 = self.send(tid, "one")
         self.assertTrue(wait_for(lambda: self.store.get(m1.id).state == "taken"))
         time.sleep(0.5)
         self.assertIsNone(self.reply(timeout=0.1))
         self.fake.agent_message(tid, "late")
         self.fake.complete_turn(tid)
+        self.assertEqual(self.reply().text, "late")  # I2: the answer of a long turn still goes back
         self.answer_with(("two done", "final_answer"))
         self.send(tid, "two")
         self.assertEqual(self.reply().text, "two done")
+
+
+class LongTurn(Base):
+    """I2: a turn longer than turn_timeout frees the worker but keeps watching for its answer."""
+
+    def long_turn(self, cwd="/w/bob"):
+        tid = self.follow(cwd=cwd)
+        self.ad.turn_timeout = 0.3
+        self.fake.on_turn_start = None
+        m = self.send(tid, "big review")
+        self.assertTrue(wait_for(lambda: self.store.get(m.id).state == "taken"))
+        ts = self.ad._threads[tid]
+        self.assertTrue(wait_for(lambda: not ts.delivering, 3), "worker still held by the long turn")
+        self.assertTrue(any(d.detached for d in ts.deliveries.values()))
+        return tid, m
+
+    def test_answer_after_timeout_is_sent(self):
+        tid, m = self.long_turn()
+        self.fake.agent_message(tid, "finally done")
+        self.fake.complete_turn(tid)
+        r = self.reply()
+        self.assertEqual((r.kind, r.text, r.sender.id), ("reply", "finally done", tid))
+        self.assertTrue(wait_for(lambda: not self.ad._threads[tid].deliveries))
+
+    def test_next_now_message_steers_while_the_long_turn_runs(self):
+        tid, m = self.long_turn()
+        m2 = self.send(tid, "urgent", now=True)  # the worker is free: it steers into the running turn
+        self.fake.wait_call("turn/steer")
+        self.assertTrue(wait_for(lambda: self.store.get(m2.id).state == "taken"))
+
+    def test_answer_after_timeout_survives_reconnect(self):
+        tid, m = self.long_turn()
+        self.fake.stop()
+        self.fake.agent_message(tid, "while away")
+        self.fake.complete_turn(tid)
+        fake2 = FakeCodex(self.sock)
+        fake2.threads = self.fake.threads
+        fake2.start()
+        self.addCleanup(fake2.stop)
+        self.assertEqual(self.reply().text, "while away")
+
+    def test_thread_closed_before_completion_notifies_sender(self):
+        tid, m = self.long_turn()
+        self.fake.close_thread(tid)
+        n = self.store.next(C1, 5)
+        self.assertEqual((n.kind, n.notice), ("reply", True))
+        self.assertEqual(n.text, "Not delivered to bob: the Codex turn ended without completing")
+
+    def test_thread_closed_mid_turn_before_timeout_notifies_sender(self):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.on_turn_start = None
+        m = self.send(tid)
+        self.assertTrue(wait_for(lambda: self.store.get(m.id).state == "taken"))
+        self.fake.close_thread(tid)
+        n = self.store.next(C1, 5)
+        self.assertEqual(n.text, "Not delivered to bob: the Codex turn ended without completing")
 
 
 class Notices(Base):
