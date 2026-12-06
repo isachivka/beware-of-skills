@@ -13,7 +13,6 @@ from . import paths
 
 LIVE_WINDOW = 15.0
 PRUNE_AFTER = 3600.0
-ORPHAN_AFTER = 7 * 86400.0
 MAX_ALIASES = 16
 MAX_TAGS = 8
 MIN_PREFIX = 6
@@ -108,7 +107,6 @@ class Registry:
             "aliases": list(s.aliases),
             "explicit": s.explicit,
             "tags": dict(s.tags),
-            "seen": s.last_seen,
         }
         self._write()
 
@@ -192,7 +190,7 @@ class Registry:
             )
             self._sessions[id] = s
             if title is not None:
-                self._apply_title(s, title)
+                self._apply_title(s, title, keep_old=False)
             self._persist(s)
             return s
 
@@ -223,7 +221,7 @@ class Registry:
 
     # ---- titles, rename, tags ----------------------------------------
 
-    def _apply_title(self, s: Session, title: str) -> None:
+    def _apply_title(self, s: Session, title: str, keep_old: bool = True) -> None:
         s.title = title
         if s.explicit:
             return
@@ -233,7 +231,8 @@ class Registry:
         if new in s.aliases:
             s.aliases.remove(new)
         new = self._free_name(new, s.id)
-        s.aliases.append(s.name)
+        if keep_old:
+            s.aliases.append(s.name)
         del s.aliases[: max(0, len(s.aliases) - MAX_ALIASES)]
         s.name = new
 
@@ -337,10 +336,6 @@ class Registry:
                 if s.ended and s.ended_at is not None and now - s.ended_at > PRUNE_AFTER:
                     del self._sessions[s.id]
                     self._saved.pop(s.id, None)
-                    changed = True
-            for sid, e in list(self._saved.items()):
-                if sid not in self._sessions and now - e.get("seen", now) > ORPHAN_AFTER:
-                    del self._saved[sid]
                     changed = True
             if changed:
                 self._write()

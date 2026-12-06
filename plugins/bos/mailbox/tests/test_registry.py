@@ -137,6 +137,27 @@ class RegistryTest(unittest.TestCase):
     def test_register_with_title(self):
         s = self.reg1("id1", title="Hello World")
         self.assertEqual(s.name, "hello-world")
+        self.assertEqual(s.aliases, [])
+        self.assertEqual(self.reg1("id2").name, "proj")
+
+    def test_restart_restores_name_saved_long_ago(self):
+        self.reg1("id1")
+        self.reg.rename("id1", "mine")
+        self.reg.tag("id1", {"a": "b"})
+        self.clock.t += 365 * 86400
+        reg = self.make()
+        reg.prune()
+        # another session cannot take the name meanwhile
+        self.assertEqual(reg.register("other", "claude-code", "/w/mine").name, "mine-2")
+        s = reg.register("id1", "claude-code", "/w/proj")
+        self.assertEqual((s.name, s.explicit, s.tags), ("mine", True, {"a": "b"}))
+
+    def test_rename_to_ended_unpruned_name_refused(self):
+        self.reg1("id1")
+        self.reg1("id2")
+        self.reg.end("id1")
+        with self.assertRaises(NameRefused):
+            self.reg.rename("id2", "proj")
 
     def test_aliases_capped_at_16(self):
         self.reg1("id1")
