@@ -99,10 +99,17 @@ Names below are the builder's to keep or change, but the parts and their behavio
   `mailbox autostart on`; (2) on first use — the Claude module or any CLI command starts it detached
   (`setsid`, stdio to null, stderr to the log, cwd home) and polls ping up to 10 s. A detached child must not
   keep the module's pipes open.
-- Never exits by itself. Stops on `mailbox daemon stop`, signal, logout. A 10 s tick prunes sessions ended more
-  than an hour ago. On shutdown: remove `daemon.json` and the socket.
+- Never exits by itself. Stops on `mailbox daemon stop`, signal, logout. A 10 s tick ends Claude Code sessions
+  offline for over an hour (no `end` came: closed pane, crash; reason "offline"; after a gap in ticks — the Mac
+  slept — the hour starts again) and prunes sessions ended more than an hour ago. On shutdown: remove
+  `daemon.json` and the socket.
 - Restart recovery: Claude modules get 404 on heartbeat and register again; the Codex adapter reconnects and
-  re-lists threads; queued deliveries reload from `sessions/*.json`.
+  re-lists threads; queued deliveries reload from `sessions/*.json`. Codex deliveries in flight are kept there
+  too, per thread (`deliveries`: message, client id, turn id once known, state `intent-sent` — written before
+  `turn/start`/`turn/steer` goes out — or `taken`). On start the adapter resumes such a thread with its turns:
+  a `userMessage` with our client id means taken, and that turn is watched for the answer (or its answer is sent
+  at once if it already ended); none means Codex never saw it, and the message goes back to the front of the
+  queue. The same check settles a `turn/start` whose answer was lost with the connection.
 
 ### Local protocol
 
@@ -114,7 +121,8 @@ Names below are the builder's to keep or change, but the parts and their behavio
 - Module routes: `register` (session id, harness, cwd, module version, protocol, per-load random id → assigned
   name, path of the `mailbox` binary), `heartbeat` (every 5 s; 404 = register again), `event` (turn start/end,
   prompt, answer — liveness only, no content kept), `delivery` (fate of a delivered message by id: taken /
-  refused / held), `send`, `name`, `tag`, `sessions`, `end`. Every report carries the load id and an increasing
+  refused / held), `send`, `name`, `tag`, `sessions`, `end` (with the load id; an end from a load that no
+  longer holds the session is a no-op). Every report carries the load id and an increasing
   sequence number; stale turn reports are dropped, delivery reports never.
 - **Receiving**: the module cannot hold a socket, so it spawns `mailbox stream <session-id>`, which does a
   long-lived `GET /stream/<id>` on the Unix socket and prints NDJSON: a ping at once and every 10 s, then
@@ -162,8 +170,10 @@ Names below are the builder's to keep or change, but the parts and their behavio
   agent called `send` to that same sender during the turn, that call is the reply and nothing is sent at turn
   end. A turn started by a reply sends nothing back.
 - Busy note: the sender is told when the target is mid-turn or waiting on a dialog ("queued: …").
-- **Tools**: `$.tool.register` (not deferred) for `sessions`, `send`, `name`, `tag`, served in the module's own
-  `tool.call` hook → shown as `mcp__mailbox__<tool>`. No MCP server needed on the Claude side.
+- **Tools**: `$.tool.register` (not deferred) for `mailbox_sessions`, `mailbox_send`, `mailbox_name`,
+  `mailbox_tag`, served in the module's own `tool.call` hook → shown as `mcp__bos__mailbox_<tool>` (the plugin's
+  name is the prefix). No MCP server needed on the Claude side. Codex gets the same four tools (`sessions`,
+  `send`, `name`, `tag`) from the MCP server `mailbox`.
 - Status line: name, or "mailbox not reachable".
 
 ### Codex side (adapter in the server)
@@ -177,7 +187,9 @@ Names below are the builder's to keep or change, but the parts and their behavio
 - **Delivery loop**, one item at a time per thread: wait until the thread is not busy (`turn/start` on a busy
   thread silently joins the running turn), re-subscribe if needed, `turn/start` with the framed text and a
   `clientUserMessageId` of `mailbox-message-<id>`; a `userMessage` item with that id confirms the take; wait for
-  that turn's `turn/completed` (15 min timeout; 5 retries 3 s apart on errors).
+  that turn's `turn/completed` (5 retries 3 s apart on errors). After 15 min the thread's next item may go
+  (the worker stops waiting), but the turn stays watched: its `turn/completed` still sends the reply; if the
+  thread closes first, the sender gets the not-delivered notice.
 - **Replies**: take the turn's last non-commentary agent message and send it as kind `reply` to the sender
   (blank → "(the turn ended without an answer text)"). Nothing is sent back for a reply, a CLI message, or when
   the agent already answered through the MCP `send`. (Codex's sandbox can block the agent from reaching the
@@ -202,6 +214,11 @@ Names below are the builder's to keep or change, but the parts and their behavio
 - Failures, never guessed and never queued for an absent target: unknown name (with live names), ambiguous
   name, offline, no stream, restarting ("send again in a moment"), in-terminal Codex, empty text.
 - Ended target: its queue is dropped, waiting items marked not delivered with the reason.
+- **Not-delivered notice**: a message from a session that ends `refused` (prompt refused, session reloaded,
+  Codex did not take or confirm it) or `removed` (target ended or went offline) puts a notice in the sender's
+  queue: kind `reply` from `mailbox`, text `Not delivered to <name>: <reason>`. It bypasses `owed` and creates
+  none, so it never loops; a notice that fails is only logged. CLI senders and replies get none; failures at
+  send time are answered synchronously instead.
 - Message states tracked by id: queued → at the session → taken | refused | removed. Queues persisted per session
   and handed again under the same id after a server restart. At-most-once into the model.
 - Request cap 1 MiB.

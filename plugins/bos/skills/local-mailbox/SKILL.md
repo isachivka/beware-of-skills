@@ -26,7 +26,8 @@ one Mac use the mailbox.
 | rename this session | `mcp__bos__mailbox_name` | `name {name}` | `mailbox name <ref> <new>` |
 | tags | `mcp__bos__mailbox_tag` | `tag {tags}` | `mailbox tag <ref> k=v ...` |
 
-The name and tag tools also take an optional `ref` (another session). Also: `mailbox status`, `mailbox doctor`, `mailbox setup [codex|claude-code] [--remove]`,
+The Claude name and tag tools also take an optional `ref` (another session); the Codex MCP `name` and `tag`
+act only on the calling thread. Also: `mailbox status`, `mailbox doctor`, `mailbox setup [codex|claude-code] [--remove]`,
 `mailbox autostart on|off`, `mailbox daemon`, `mailbox selftest [--live [--dev] [--keep] [--only …]]`.
 
 ## Names
@@ -46,6 +47,9 @@ A message arrives as `Message from <sender> via mailbox:` and a reply as
 - Never answer a reply, and never send "thanks" / "ok": that starts a loop. Act on a reply, or send
   the next question only when you have one.
 - After sending, end your turn. The answer comes later as a message; do not poll or sleep for it.
+- If your message could not be delivered after all (the receiver reloaded, ended, went offline, or its turn
+  never completed), a reply from `mailbox` comes instead: `Not delivered to <name>: <reason>`. Do not answer
+  it; send again if it still matters.
 
 ## Busy and merged
 
@@ -59,8 +63,9 @@ A message arrives as `Message from <sender> via mailbox:` and a reply as
 
 Codex gets messages only when it runs on `codex app-server daemon` (LaunchAgent `local.codex-daemon`):
 start it as `codex --dangerously-bypass-approvals-and-sandbox` with no `-c` flags. A Codex started with
-`-c` or `--no-daemon` (for instance a `codex` alias that adds `-c`) shows as `codex-hooked`: it can send
-but cannot receive.
+`-c` or `--no-daemon` (for instance a `codex` alias that adds `-c`) cannot receive. After
+`mailbox setup codex` (hooks) it shows as `codex-hooked` and can send; without that setup it is not listed
+at all.
 
 ## Troubleshooting
 
