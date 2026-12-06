@@ -358,7 +358,7 @@ class CodexAdapter(object):
         listed = set(self._list(conn))
         self._sweep(listed)
         now = self.clock()
-        ends, due, unsub, touch = [], [], [], []
+        ends, due, unsub, touch, dropped = [], [], [], [], []
         with self._cond:
             for tid in list(self._closed):
                 if now - self._closed[tid] > max(CLOSED_QUIET * self.poll, 0.2):
@@ -372,6 +372,8 @@ class CodexAdapter(object):
                         ends.append(ts)
                     elif ts.last_active < started:
                         del self._threads[ts.id]
+                        if any(d.recovered for d in ts.deliveries.values()):
+                            dropped.append(ts.id)  # never followed again after a restart: settle its records
                     continue
                 if ts.followed:
                     touch.append(ts.id)
@@ -381,6 +383,8 @@ class CodexAdapter(object):
                     unsub.append(ts)
         for ts in ends:
             self._end(ts.id, "no longer loaded")
+        for tid in dropped:
+            self._settle_gone(tid)
         for tid in touch:
             try:
                 self.reg.touch(tid)
@@ -454,8 +458,12 @@ class CodexAdapter(object):
         return r
 
     def _follow(self, conn: _Conn, ts: _Thread) -> None:
-        recovered = self._recover(ts) if not ts.followed else []
+        if not ts.followed:
+            self._recover(ts)  # adds records not rebuilt yet; earlier ones stay until a resume settles them
         with self._cond:
+            # every recovered delivery still unsettled, also those left by a failed earlier resume; taken before
+            # the resume, which may answer and forget one whose turn already ended
+            unsettled = [d for d in ts.deliveries.values() if d.recovered and d.uncertain]
             with_turns = any(
                 not d.done and (d.taken or d.turn_id or d.uncertain) for d in ts.deliveries.values()
             )
@@ -468,7 +476,7 @@ class CodexAdapter(object):
             if ts.attempts == 1:
                 self.log("codex: cannot follow %s yet: %s", ts.id, e.message)
             return
-        self._settle_recovered(ts, recovered)
+        self._settle_recovered(ts, unsettled)
         th = r.get("thread") or {}
         cwd = r.get("cwd") or th.get("cwd") or ""
         name = th.get("name")
@@ -552,19 +560,22 @@ class CodexAdapter(object):
         if self._swept:
             return
         self._swept = True
-        for sid, recs in self.store.tracked_deliveries().items():
-            if sid in listed:
+        for sid in self.store.tracked_deliveries():
+            if sid not in listed:
+                self._settle_gone(sid)
+
+    def _settle_gone(self, sid: str) -> None:
+        """The persisted records of a thread codex no longer has: the senders are told."""
+        for rec in self.store.tracked_deliveries(sid):
+            try:
+                m = Message.from_json(rec["message"])
+            except (KeyError, TypeError, ValueError, AttributeError):
                 continue
-            for rec in recs:
-                try:
-                    m = Message.from_json(rec["message"])
-                except (KeyError, TypeError, ValueError, AttributeError):
-                    continue
-                self.store.untrack_delivery(sid, m.id)
-                if rec.get("state") == "taken":
-                    self.store.notify_undelivered(m, TURN_UNFINISHED)
-                else:
-                    self.store.report(sid, m.id, "refused", ENDED)
+            self.store.untrack_delivery(sid, m.id)
+            if rec.get("state") == "taken":
+                self.store.notify_undelivered(m, TURN_UNFINISHED)
+            else:
+                self.store.report(sid, m.id, "refused", ENDED)
 
     def _end(self, tid: str, why: str) -> None:
         with self._cond:

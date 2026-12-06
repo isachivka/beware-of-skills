@@ -601,6 +601,75 @@ class Restart(Base):
         self.assertEqual(self.reply().text, "seen it")
         self.fake._m_turn_start = orig_start
 
+    def fail_first_resume(self, how):
+        if how == "rpc":
+            self.fake.fail_next("thread/resume", "daemon still starting")
+            return
+        orig = self.fake._m_thread_resume
+        dropped = []
+
+        def drop_once(conn, params, after):
+            if not dropped:
+                dropped.append(1)
+                conn.drop()
+                raise OSError("dropped")
+            return orig(conn, params, after)
+
+        self.fake._m_thread_resume = drop_once
+
+    def taken_by_codex_then_first_resume_fails(self, how):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.on_turn_start = None
+        hidden = self.hide_items()
+        m = self.send(tid, "once only")
+        self.fake.wait_call("turn/start")
+        time.sleep(0.2)
+        self.ad.stop()
+        hidden["on"] = False
+        n = len(self.fake.calls("thread/resume"))
+        self.fail_first_resume(how)
+        self.restart()
+        self.fake.wait_call("thread/resume", count=n + 2)  # the failed one, then the one that settles
+        self.assertTrue(wait_for(lambda: self.store.get(m.id) is not None and self.store.get(m.id).state == "taken"))
+        self.fake.agent_message(tid, "answered once")
+        self.fake.complete_turn(tid)
+        self.assertEqual(self.reply().text, "answered once")
+        time.sleep(0.3)
+        self.assertEqual(len(self.turn_starts()), 1)
+        self.assertEqual(len(self.user_items(tid, "mailbox-message-" + m.id)), 1)
+        self.assertIsNone(self.reply(timeout=0.3))
+        self.assertTrue(wait_for(lambda: not self.ad._threads[tid].deliveries))
+
+    def never_seen_then_first_resume_fails(self, how):
+        tid = self.follow(cwd="/w/bob")
+        restore = self.block_turn_start()
+        m = self.send(tid, "try again")
+        self.fake.wait_call("turn/start")
+        self.ad.stop()
+        restore()
+        self.answer_with(("delivered once", "final_answer"))
+        self.fail_first_resume(how)
+        self.restart()
+        self.assertEqual(self.reply().text, "delivered once")
+        time.sleep(0.3)
+        self.assertEqual(len(self.turn_starts()), 2)  # the lost one before the restart, then exactly one
+        self.assertEqual(len(self.user_items(tid, "mailbox-message-" + m.id)), 1)
+        self.assertIsNone(self.reply(timeout=0.3))
+        self.assertTrue(wait_for(lambda: not self.ad._threads[tid].deliveries))
+        self.assertEqual(self.record(tid)[0], [])
+
+    def test_first_resume_fails_codex_had_it(self):
+        self.taken_by_codex_then_first_resume_fails("rpc")
+
+    def test_first_resume_fails_codex_never_saw_it(self):
+        self.never_seen_then_first_resume_fails("rpc")
+
+    def test_first_resume_lost_connection_codex_had_it(self):
+        self.taken_by_codex_then_first_resume_fails("drop")
+
+    def test_first_resume_lost_connection_codex_never_saw_it(self):
+        self.never_seen_then_first_resume_fails("drop")
+
     def test_records_of_a_thread_gone_while_down_notify_the_sender(self):
         tid = self.follow(cwd="/w/bob")
         self.fake.on_turn_start = None
