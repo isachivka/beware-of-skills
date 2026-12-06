@@ -55,6 +55,12 @@ Workspace archives live in `~/.agterm-backup/archives/<name>.json`, single sessi
   pane that had one. `--no-boot` leaves plain shells; `--keep` keeps the archive file
   (otherwise a successful restore consumes it); `--force` restores into an already-open
   workspace.
+- **Forks** (`agterm-fork` panes, `claude --resume <parent> --fork-session`): the id comes
+  from the hook only — the argv names the parent, and resuming that would put a second pane
+  on the parent's session. A fork that never got a prompt has no transcript yet, so
+  `--resume <its id>` would find nothing; it is archived with `fork_of: <parent>` and
+  restored as `claude --resume <parent> --fork-session <flags>`. A used fork resumes itself.
+  `test_archive_fork.py` covers it.
 - After booting a claude, `restore` waits for its "resume full session as-is / from
   summary" question and answers **2** (full session) — the same reason you restored it.
   `--answer-choice 1` / `--no-answer` change that.

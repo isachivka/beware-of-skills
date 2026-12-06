@@ -55,6 +55,42 @@ def norm_flags(argv, agent):
     return out
 
 
+def fork_parent(argv, agent):
+    """The session a fork launch branches from, or None. claude forks with
+    `--resume <parent> --fork-session`, codex with `codex fork <parent>`."""
+    if agent == "codex":
+        if len(argv) > 1 and argv[0] == "fork" and UUID_RE.fullmatch(argv[1]):
+            return argv[1]
+        return None
+    if "--fork-session" not in argv:
+        return None
+    for i, a in enumerate(argv):
+        if a in ("--resume", "-r") and i + 1 < len(argv) and UUID_RE.fullmatch(argv[i + 1]):
+            return argv[i + 1]
+        for pre in ("--resume=", "-r="):
+            if a.startswith(pre) and UUID_RE.fullmatch(a[len(pre):]):
+                return a[len(pre):]
+    return None
+
+
+# A /clear, /compact or /resume inside a fork's pane starts a session of its own, though
+# the argv still names the fork's parent.
+NOT_FORK_EVENTS = ("clear", "compact", "resume")
+
+
+def fork_of(argv, agent, event, sid, prev):
+    """The parent an unused fork can be re-forked from. A fork that never got a prompt
+    has a session id but no transcript yet, so `--resume <its id>` finds nothing; its
+    parent is what restore resumes with `--fork-session` instead. Kept for as long as
+    the pane stays on the same session id."""
+    if prev.get("claude_session_id") == sid and prev.get("fork_of"):
+        return prev["fork_of"]
+    if not argv or event in NOT_FORK_EVENTS:
+        return None
+    parent = fork_parent(argv[1:], agent)
+    return parent if parent and parent != sid else None
+
+
 def agent_proc(agent):
     """(pid, argv) of the agent process this hook was spawned from. Walked up the
     process tree: a hook may run under an intermediate shell. ps joins argv with
@@ -211,6 +247,7 @@ def main() -> None:
         "window_id": os.environ.get("AGTERM_WINDOW_ID") or None,
         "pane_role": role,
         "claude_session_id": sid,
+        "fork_of": fork_of(argv, agent, event, sid, prev),
         "transcript_path": transcript,
         "cwd": data.get("cwd") or "",
         "source": event,

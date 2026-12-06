@@ -9,6 +9,7 @@ Session ids come from the agterm-backup capture hook; this tool is a separate co
 `agterm-backup restore`, which only ever deals with what is currently open.
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import time
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".agterm-backup")
 LIVE_DIR = os.path.join(STATE_DIR, "live")
+PROJECTS = os.path.join(HOME, ".claude", "projects")
 ARCHIVE_DIR = os.path.join(STATE_DIR, "archives")
 SESSION_DIR = os.path.join(ARCHIVE_DIR, "sessions")
 KEYMAP = os.path.join(HOME, ".config", "agterm", "keymap.conf")
@@ -143,26 +145,57 @@ def drop_positionals(flags, agent="claude"):
     return out
 
 
-def resume_cmd(agent, sid, flags):
-    """Shell-quoted: a pane's argv can hold an apostrophe or a backtick."""
+def resume_cmd(agent, sid, flags, fork=False):
+    """Shell-quoted: a pane's argv can hold an apostrophe or a backtick. `fork=True`
+    branches `sid` anew instead of entering it."""
     flags = drop_positionals(flags, agent)
-    parts = (["codex", "resume", sid] if agent == "codex"
-             else ["claude", "--resume", sid]) + list(flags)
+    if agent == "codex":
+        parts = ["codex", "fork" if fork else "resume", sid]
+    else:
+        parts = ["claude", "--resume", sid] + (["--fork-session"] if fork else [])
+    parts += list(flags)
     return " ".join(shlex.quote(t) for t in parts)
 
 
 def resume_id(argv):
     """The session id already on the command line: `claude --resume <id>` or
-    `codex resume|fork <id>`."""
+    `codex resume <id>`. A fork's argv names its PARENT (`--resume <parent>
+    --fork-session`, `codex fork <parent>`), never the fork's own id, so it yields
+    nothing here — see fork_parent."""
+    if fork_parent(argv[1:], os.path.basename(argv[0]) if argv else ""):
+        return None
     for i, a in enumerate(argv):
-        if a in ("--resume", "-r", "resume", "fork") and i + 1 < len(argv):
+        if a in ("--resume", "-r", "resume") and i + 1 < len(argv):
             cand = argv[i + 1]
             if UUID_RE.match(cand):
                 return cand
     return None
 
 
-def live_id(pane_id, role, agent):
+def fork_parent(argv, agent="claude"):
+    """The session a fork launch branches from (argv after the binary), or None:
+    claude's `--resume <parent> --fork-session`, codex's `fork <parent>`."""
+    if agent == "codex":
+        if len(argv) > 1 and argv[0] == "fork" and UUID_RE.match(argv[1]):
+            return argv[1]
+        return None
+    if "--fork-session" not in argv:
+        return None
+    for i, a in enumerate(argv):
+        if a in ("--resume", "-r") and i + 1 < len(argv) and UUID_RE.match(argv[i + 1]):
+            return argv[i + 1]
+        for pre in ("--resume=", "-r="):
+            if a.startswith(pre) and UUID_RE.match(a[len(pre):]):
+                return a[len(pre):]
+    return None
+
+
+def transcript_exists(sid):
+    """Whether claude has a transcript for `sid` under any project slug."""
+    return bool(sid) and bool(glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl")))
+
+
+def live_rec(pane_id, role, agent):
     """The hook's record for this pane, only if the same agent wrote it."""
     try:
         with open(os.path.join(LIVE_DIR, "%s-%s.json" % (pane_id.upper(), role))) as fh:
@@ -171,20 +204,55 @@ def live_id(pane_id, role, agent):
         return None
     if (rec.get("agent") or "claude") != agent:
         return None
-    return rec.get("claude_session_id")
+    return rec
+
+
+def live_id(pane_id, role, agent):
+    return (live_rec(pane_id, role, agent) or {}).get("claude_session_id")
 
 
 def pane_record(pane_id, role, argv, cwd):
     agent = os.path.basename(argv[0]) if argv else ""
-    is_agent = agent in AGENTS
-    return {
+    if agent not in AGENTS:
+        return {"role": role, "cwd": cwd, "agent": None, "is_claude": False,
+                "claude_session_id": None, "flags": []}
+    rec = live_rec(pane_id, role, agent)
+    parent = (rec or {}).get("fork_of")
+    if not parent and (rec is None or rec.get("source") == "fork"):
+        # only a fork's own start event leaves source=fork; after a /clear or /resume
+        # the argv still names the parent but the pane has moved on
+        parent = fork_parent(argv[1:], agent)
+    out = {
         "role": role,
         "cwd": cwd,
-        "agent": agent if is_agent else None,
-        "is_claude": is_agent,          # kept for archives written by older versions
-        "claude_session_id": (live_id(pane_id, role, agent) or resume_id(argv)) if is_agent else None,
-        "flags": strip_resume(argv, agent) if is_agent else [],
+        "agent": agent,
+        "is_claude": True,              # kept for archives written by older versions
+        "claude_session_id": (rec or {}).get("claude_session_id") or resume_id(argv),
+        "flags": strip_resume(argv, agent),
     }
+    if parent:
+        out["fork_of"] = parent
+    return out
+
+
+def boot_line(p):
+    """What to type to bring an archived pane's agent back, or None.
+
+    An unused claude fork — one that never got a prompt — has an id but no transcript,
+    so `--resume <its id>` finds no conversation; and a fork the hook never saw has no
+    id of its own at all. Both are forked from their parent again."""
+    agent = p.get("agent") or "claude"
+    sid, parent = p.get("claude_session_id"), p.get("fork_of")
+    if parent and (not sid or (agent == "claude" and not transcript_exists(sid)
+                               and transcript_exists(parent))):
+        return resume_cmd(agent, parent, p.get("flags", []), fork=True)
+    if sid:
+        return resume_cmd(agent, sid, p.get("flags", []))
+    return None
+
+
+def resumable(p):
+    return bool(p.get("claude_session_id") or p.get("fork_of"))
 
 
 def snap_session(s):
@@ -230,10 +298,9 @@ def restore_session(s, wsname, no_boot=False, after=None, booted=None):
                       "%.3f" % float(s["split_ratio"]), "--target", sid)
 
     for p in s["panes"]:
-        if no_boot or not p.get("claude_session_id"):
+        line = None if no_boot else boot_line(p)
+        if not line:
             continue
-        line = resume_cmd(p.get("agent") or "claude", p["claude_session_id"],
-                          p.get("flags", []))
         if p["role"] == "right" and p.get("cwd") and p["cwd"] != s["cwd"]:
             line = "cd %s && %s" % (p["cwd"], line)
         pane = "right" if p["role"] == "right" else "left"
@@ -345,9 +412,9 @@ def cmd_archive(args):
     with open(path, "w") as fh:
         json.dump(snap, fh, indent=1)
 
-    claudes = sum(1 for s in sessions for p in s["panes"] if p["claude_session_id"])
+    claudes = sum(1 for s in sessions for p in s["panes"] if resumable(p))
     missing = sum(1 for s in sessions for p in s["panes"]
-                  if p.get("agent") and not p["claude_session_id"])
+                  if p.get("agent") and not resumable(p))
     print("archived %r%s: %d session(s), %d agent(s) resumable" %
           (ws.get("name"), " as %r" % snap["archive_name"] if suffix else "",
            len(sessions), claudes))
@@ -392,9 +459,9 @@ def cmd_archive_session(args):
     with open(path, "w") as fh:
         json.dump(snap, fh, indent=1)
 
-    agents = sum(1 for p in snap["session"]["panes"] if p.get("claude_session_id"))
+    agents = sum(1 for p in snap["session"]["panes"] if resumable(p))
     missing = sum(1 for p in snap["session"]["panes"]
-                  if p.get("agent") and not p.get("claude_session_id"))
+                  if p.get("agent") and not resumable(p))
     print("archived session %r from %r%s (%d agent(s) resumable)"
           % (sess.get("name"), ws.get("name"),
              " as %r" % snap["archive_name"] if suffix else "", agents))
@@ -417,7 +484,7 @@ def cmd_list(args):
     rows = []
     for kind, label, path, d in iter_archives():
         sessions = d["sessions"] if kind == "workspace" else [d["session"]]
-        agents = sum(1 for s in sessions for p in s["panes"] if p.get("claude_session_id"))
+        agents = sum(1 for s in sessions for p in s["panes"] if resumable(p))
         rows.append((kind, label, d.get("ts", "?"), len(sessions), agents))
     if not rows:
         print("no archives yet")

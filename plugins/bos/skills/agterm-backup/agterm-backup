@@ -211,6 +211,41 @@ def _flags(argv, agent="claude"):
     return norm_flags(list(argv[1:]), agent)
 
 
+def fork_parent(argv, agent="claude"):
+    """The session a fork launch branches from (argv after the binary), or None:
+    claude's `--resume <parent> --fork-session`, codex's `fork <parent>`. Such an argv
+    names the PARENT, never the fork's own session."""
+    if agent == "codex":
+        if len(argv) > 1 and argv[0] == "fork" and UUID_RE.fullmatch(argv[1]):
+            return argv[1]
+        return None
+    if "--fork-session" not in argv:
+        return None
+    for i, a in enumerate(argv):
+        if a in ("--resume", "-r") and i + 1 < len(argv) and UUID_RE.fullmatch(argv[i + 1]):
+            return argv[i + 1]
+        for pre in ("--resume=", "-r="):
+            if a.startswith(pre) and UUID_RE.fullmatch(a[len(pre):]):
+                return a[len(pre):]
+    return None
+
+
+def transcript_exists(sid):
+    """Whether claude has a transcript for `sid` under any project slug."""
+    return bool(sid) and bool(glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl")))
+
+
+def pane_argvs(tree):
+    """(pane_uuid, role) -> the argv running there."""
+    out = {}
+    for ws in tree.get("workspaces", []):
+        for s in ws.get("sessions", []):
+            pid = (s.get("id") or "").upper()
+            out[(pid, "left")] = s.get("foreground") or []
+            out[(pid, "right")] = s.get("splitForeground") or []
+    return out
+
+
 def live_for(live, pid, role, agent):
     """A pane's live record, but only when it was written by the agent running there
     now — a pane that ran claude yesterday and codex today must not resume the claude."""
@@ -220,7 +255,7 @@ def live_for(live, pid, role, agent):
     return None
 
 
-def resume_cmd(agent, sid, flags, cwd=None):
+def resume_cmd(agent, sid, flags, cwd=None, fork=False):
     """The shell line that puts an agent back into session `sid`.
 
     `cd` first when the agent's own cwd is known: `claude --resume <id>` finds the
@@ -228,9 +263,15 @@ def resume_cmd(agent, sid, flags, cwd=None):
     session that entered a worktree belongs there, not in the pane's shell cwd.
 
     Every token is shell-quoted: these come from a pane's argv, so one apostrophe types
-    a line the shell never finishes and a backtick would be command substitution."""
-    parts = (["codex", "resume", sid] if agent == "codex"
-             else ["claude", "--resume", sid]) + list(flags)
+    a line the shell never finishes and a backtick would be command substitution.
+
+    `fork=True` branches `sid` again instead of entering it: an unused fork has no
+    transcript of its own, so its parent is forked anew."""
+    if agent == "codex":
+        parts = ["codex", "fork" if fork else "resume", sid]
+    else:
+        parts = ["claude", "--resume", sid] + (["--fork-session"] if fork else [])
+    parts += list(flags)
     line = " ".join(shlex.quote(t) for t in parts)
     if cwd:
         line = "cd %s && %s" % (shlex.quote(cwd), line)
@@ -339,10 +380,11 @@ def read_live():
     return out
 
 
-def harvest_scrollback(pane_uuid, cwd, agent="claude"):
+def harvest_scrollback(pane_uuid, cwd, agent="claude", exclude=None):
     """Deterministic bonus: claude's `/status` prints 'Session ID: <uuid>', and codex
     prints 'codex resume <uuid>' when it exits. Accept an id only if its transcript
-    exists on disk."""
+    exists on disk. `exclude` is a fork's parent: a fork replays the parent's history
+    into its scrollback, ids and all, and the parent is not this pane's session."""
     try:
         out = subprocess.run(["agtermctl", "session", "text", "--all",
                               "--target", pane_uuid], capture_output=True,
@@ -354,14 +396,14 @@ def harvest_scrollback(pane_uuid, cwd, agent="claude"):
     if agent == "codex":
         ids = re.findall(r"codex resume ([0-9a-fA-F-]{36})", out.stdout)
         for cand in reversed(ids):
-            if _codex_thread_exists(cand.lower()):
+            if cand.lower() != exclude and _codex_thread_exists(cand.lower()):
                 return cand.lower()
         return None
     proj = os.path.join(PROJECTS, slug(cwd))
     # scan newest-first: last printed id wins
     ids = UUID_RE.findall(out.stdout)
     for cand in reversed(ids):
-        if os.path.exists(os.path.join(proj, cand.lower() + ".jsonl")):
+        if cand.lower() != exclude and os.path.exists(os.path.join(proj, cand.lower() + ".jsonl")):
             return cand.lower()
     return None
 
@@ -735,20 +777,26 @@ def cmd_snap(args):
     tree = load_tree()
     windows = agtermctl("window", "list", "--json")
     live = read_live()
+    argvs = pane_argvs(tree)
 
     panes = []
     for pid, role, cwd, wsname, title, flags, agent in iter_agent_panes(tree):
         rec = live_for(live, pid, role, agent)
         sid = rec["claude_session_id"] if rec else None
         source = "hook" if rec else None
+        parent = (rec or {}).get("fork_of")
+        if not parent and (rec is None or rec.get("source") == "fork"):
+            # only a fork's own start event leaves source=fork; after a /clear or
+            # /resume the argv still names the parent but the pane moved on
+            parent = fork_parent((argvs.get((pid, role)) or [])[1:], agent)
         if not sid and args.harvest:
-            sid = harvest_scrollback(pid, cwd, agent)
+            sid = harvest_scrollback(pid, cwd, agent, exclude=parent)
             source = "scrollback" if sid else None
         panes.append({
             "pane_uuid": pid, "pane_role": role, "workspace_name": wsname,
             "cwd": cwd, "session_title": title, "resume_flags": flags, "agent": agent,
             "agent_cwd": (rec or {}).get("agent_cwd"),
-            "claude_session_id": sid, "id_source": source,
+            "claude_session_id": sid, "id_source": source, "fork_of": parent,
         })
 
     snap = {
@@ -833,6 +881,7 @@ def collect_records(cutoff=None):
         recs[(pid, role)] = {
             "pane_uuid": pid, "pane_role": role, "agent": agent,
             "claude_session_id": r.get("claude_session_id"),
+            "fork_of": r.get("fork_of"),
             "transcript_path": r.get("transcript_path") or "",
             "cwd": r.get("cwd") or "",
             "agent_cwd": r.get("agent_cwd") or None,
@@ -858,13 +907,20 @@ def collect_records(cutoff=None):
                 recs[key] = {
                     "pane_uuid": key[0], "pane_role": key[1], "agent": agent,
                     "claude_session_id": p["claude_session_id"],
+                    "fork_of": p.get("fork_of"),
                     "transcript_path": "", "cwd": p.get("cwd") or "",
                     "agent_cwd": p.get("agent_cwd") or None,
                     "resume_flags": flags, "ts": snap.get("ts") or "",
                     "id_source": p.get("id_source") or "snapshot",
                 }
-            elif not cur["resume_flags"] and flags and cur["agent"] == agent:
+                continue
+            if cur["agent"] != agent:
+                continue
+            if not cur["resume_flags"] and flags:
                 cur["resume_flags"] = flags
+            if (not cur.get("fork_of") and p.get("fork_of")
+                    and p.get("claude_session_id") == cur["claude_session_id"]):
+                cur["fork_of"] = p["fork_of"]   # a record from before the hook kept it
     return recs
 
 
@@ -896,13 +952,23 @@ def cmd_restore(args):
             plan.append((r, meta, None,
                          "SKIP: %s already running here" % os.path.basename(fg[0])))
             continue
-        tp = r.get("transcript_path")
-        if tp and not os.path.exists(tp):
-            plan.append((r, meta, None, "SKIP: transcript gone from disk"))
-            continue
         cwd = r.get("agent_cwd")
         if cwd and cwd == meta["cwd"]:
             cwd = None                      # the shell is already there
+        tp = r.get("transcript_path")
+        parent = r.get("fork_of")
+        gone = (not os.path.exists(tp)) if tp else (
+            bool(parent) and r["agent"] == "claude" and not transcript_exists(sid))
+        if gone:
+            if r["agent"] == "claude" and parent and transcript_exists(parent):
+                # a fork that never got a prompt: claude writes its transcript on the
+                # first message, so there is nothing to resume — fork the parent again
+                r["id_source"] = "unused fork of %s" % parent[:8]
+                plan.append((r, meta, resume_cmd("claude", parent, r["resume_flags"], cwd,
+                                                 fork=True), "inject"))
+                continue
+            plan.append((r, meta, None, "SKIP: transcript gone from disk"))
+            continue
         plan.append((r, meta, resume_cmd(r["agent"], sid, r["resume_flags"], cwd), "inject"))
 
     def label(r, meta):

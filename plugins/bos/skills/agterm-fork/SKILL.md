@@ -52,8 +52,11 @@ on, no Claude
 involved. The wrapper resolves the newest installed copy of the skill at call time, because
 the plugin cache path carries a commit sha and would otherwise break on every update.
 
-Focus stays where it was (`--no-select`). The fork gets its own live record, so
-`agterm-backup` covers it like any other session.
+Focus stays where it was (`--no-select`). The fork gets its own live record (with its parent
+as `fork_of`), so `agterm-backup` and `agterm-archive` cover it like any other session. A fork
+of a fork that never got a prompt forks the parent instead: the unused one has no transcript
+yet. A pane's argv is never read as its own id when it carries `--fork-session` — that id is
+the parent's.
 
 A palette launch is detached with no terminal, so the wrapper writes that run to
 `~/.local/state/agterm-fork/palette.log` (argv, PATH, socket, the script's output, exit code) and
