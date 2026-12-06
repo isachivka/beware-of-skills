@@ -147,3 +147,39 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+HOOKS_REVIEW = """  >_ OpenAI Codex (v0.166.0)
+  Hooks
+  Lifecycle hooks from config and enabled plugins.
+  ⚠ 13 hooks need review before they can run.
+  Event                 Installed   Active      Review      Description
+› PreToolUse            2           1           1           Before a tool executes
+  SessionStart          3           1           2           When a new session starts
+↓
+  t trust all · enter review · esc close
+"""
+
+CODEX_READY = """  >_ OpenAI Codex (v0.172.0)
+  /review - review any changes and find issues
+› Ask Codex to do anything
+  GPT-6-Astra medium · /tmp
+"""
+
+
+class CodexScreenTests(unittest.TestCase):
+    def test_hooks_review_is_closed_not_ready(self):
+        # the list cursor "›" must not pass for the prompt: typing there would hit "t" (trust all)
+        self.assertEqual(selftest.codex_screen_key(HOOKS_REVIEW), "\x1b")
+
+    def test_update_prompt_is_skipped(self):
+        screen = "  Update available · 0.172.0 → 0.174.0\n› 1. Update now\n  2. Skip\n  3. Skip until next version\n"
+        self.assertEqual(selftest.codex_screen_key(screen), "\x1b")
+
+    def test_directory_trust_is_accepted(self):
+        self.assertEqual(selftest.codex_screen_key("Do you trust the contents of this directory?\n› 1. Yes"), "\r")
+
+    def test_prompt_is_ready(self):
+        self.assertIsNone(selftest.codex_screen_key(CODEX_READY))
+        self.assertTrue(selftest.codex_screen_ready(CODEX_READY))
+        self.assertFalse(selftest.codex_screen_ready(HOOKS_REVIEW))
