@@ -43,6 +43,7 @@ HOOK_ACTIVITY = {"SessionStart": "idle", "UserPromptSubmit": "running", "Stop": 
 REEXEC_DELAY = 0.2
 SLEPT_GAP = 60.0  # no tick for this long: the machine slept
 REEXEC_WANTED_ENV = "MAILBOX_REEXEC_WANTED"
+REEXEC_LOCK_ENV = "MAILBOX_REEXEC_LOCK_FD"  # daemon.lock held across a re-exec: no other server starts in the gap
 
 # Runs in its own session (setsid); forks once more so the server is no session leader and the
 # caller's child exits at once (nothing left to reap, no controlling terminal ever again).
@@ -392,7 +393,26 @@ class Server(object):
             self._threads.append(t)
         self.log("listening on 127.0.0.1:%d and %s", self.port, self.sock_path)
 
+    def _inherited_lock(self) -> bool:
+        """Take over daemon.lock from the server that re-exec'd into this process (same lock file only)."""
+        raw = os.environ.pop(REEXEC_LOCK_ENV, None)
+        if not raw:
+            return False
+        try:
+            fd = int(raw)
+            st, want = os.fstat(fd), os.stat(str(self.dir / "daemon.lock"))
+            if (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino):
+                return False
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # ours already: the same open file
+            os.set_inheritable(fd, False)
+        except (ValueError, OSError):
+            return False
+        self._lock_fd = fd
+        return True
+
     def _acquire_lock(self) -> None:
+        if self._inherited_lock():
+            return
         fd = os.open(str(self.dir / "daemon.lock"), os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + self.lock_wait
         while True:
@@ -463,7 +483,8 @@ class Server(object):
                 os.unlink(str(self.sock_path))
             except OSError:
                 pass
-            self._release_lock()
+            if self.reexec_pending is None:
+                self._release_lock()  # a re-exec keeps it: run() hands it to the new program
             self.log("stopped")
             self.log.close()
             self.stopped.set()
@@ -884,6 +905,9 @@ def run(state_dir, log: bool = True, **kw) -> int:
         argv, wanted = srv.reexec_pending
         env = dict(os.environ, MAILBOX_HOME=str(srv.dir))
         env[REEXEC_WANTED_ENV] = wanted
+        if srv._lock_fd is not None:
+            os.set_inheritable(srv._lock_fd, True)
+            env[REEXEC_LOCK_ENV] = str(srv._lock_fd)
         sys.stdout.flush()
         sys.stderr.flush()
         try:

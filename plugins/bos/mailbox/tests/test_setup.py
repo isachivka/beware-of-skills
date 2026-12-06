@@ -579,6 +579,41 @@ class ReexecTests(unittest.TestCase):
         log = (sd / "daemon.log").read_text()
         self.assertIn("re-exec", log)
 
+    def test_server_started_in_the_reexec_gap_does_not_win(self):
+        """Minor 5 / live reexec: a module's `daemon --detach` landing while the server re-execs used to take
+        daemon.lock and leave the old version running. The lock is now held across the exec."""
+        home = temp_home(self)
+        sd = home / "s"
+        new = self.newer_copy(home, "0.2.0")
+        w = setup.install_wrapper(home / ".local" / "bin")
+        slow = home / "slow-reexec"
+        slow.write_text("#!/bin/sh\nsleep 1.5\nexec %s daemon\n" % w)
+        slow.chmod(0o755)
+        env = dict(os.environ, HOME=str(home), MAILBOX_HOME=str(sd), MAILBOX_ROOT=str(new),
+                   CODEX_CONTROL_SOCKET=str(home / "no-codex.sock"))
+        p = subprocess.Popen(
+            [sys.executable, "-c", helpers.SPAWN, helpers.PKG, str(sd),
+             repr({"reexec": [str(slow)], "codex_socket": str(home / "no-codex.sock")})],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(helpers.kill, p)
+        st = wait_for(lambda: client.ping(sd), timeout=10)
+        token = (sd / "token").read_text().strip()
+        body = {"session_id": "A", "harness": "claude-code", "cwd": "/w/alpha", "load_id": "L1", "protocol": 1,
+                "module_version": "0.2.0"}
+        self.assertEqual(tcp(st["port"], token, "POST", "/m/register", body)[0], 200)
+        self.assertTrue(wait_for(lambda: client.ping(sd, timeout=0.2) is None, timeout=5))  # in the gap
+        rival = subprocess.Popen(
+            [sys.executable, "-c", helpers.SPAWN, helpers.PKG, str(sd),
+             repr({"reexec": [], "codex_socket": str(home / "no-codex.sock")})],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(helpers.kill, rival)
+        self.assertEqual(rival.wait(15), 0)  # it waited for the lock, then found the re-exec'd server
+        self.assertIn(b"already running", rival.stderr.read())
+        now = client.ping(sd)
+        self.assertEqual((now["version"], now["pid"]), ("0.2.0", p.pid))
+
     def test_reexec_that_does_not_reach_the_version_does_not_loop(self):
         home = temp_home(self)
         sd = home / "s"
