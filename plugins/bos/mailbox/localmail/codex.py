@@ -1,0 +1,774 @@
+"""Codex adapter: follows the threads of the shared `codex app-server daemon` as mailbox sessions.
+
+One connection to the control socket (WebSocket, JSON-RPC without "jsonrpc"). A reader thread routes answers
+and notifications; the run loop polls thread/loaded/list and follows each thread with thread/resume; one worker
+per followed thread delivers its queued messages as turns and sends the turn's answer back as the reply.
+
+A turn is ours only when a userMessage item with our client id (`mailbox-message-<message id>`) arrives in it.
+"""
+import itertools
+import os
+import socket
+import threading
+import time
+import traceback
+from collections import OrderedDict
+from typing import Callable, Dict, List, Optional
+
+from . import VERSION, frames, ws
+from .messages import Message, MessageStore, Party, SendError
+from .registry import Registry, RegistryError
+
+HARNESS = "codex"
+CLIENT_PREFIX = "mailbox-message-"
+CLIENT_INFO = {"name": "mailbox", "title": "Local mailbox", "version": VERSION}
+ENDED = "session ended before delivery"
+CALL_TIMEOUT = 30.0
+CLOSED_QUIET = 2.0  # polls after thread/closed that may still list the thread
+
+
+def default_socket_path(env=None) -> str:
+    env = os.environ if env is None else env
+    p = env.get("CODEX_CONTROL_SOCKET")
+    if p:
+        return p
+    home = env.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+    return os.path.join(home, "app-server-control", "app-server-control.sock")
+
+
+class RpcError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class Lost(Exception):
+    """The connection is gone. sent: the request may have reached the daemon."""
+
+    def __init__(self, sent: bool):
+        super().__init__("connection to codex lost")
+        self.sent = sent
+
+
+class _Conn(object):
+    """One initialized connection: calls, notifications, a reader thread."""
+
+    def __init__(self, sock: ws.WS, on_note: Callable, on_lost: Callable, log):
+        self.ws = sock
+        self._on_note = on_note
+        self._on_lost = on_lost
+        self._log = log
+        self._lock = threading.Lock()
+        self._ids = itertools.count(1)
+        self._waiting: Dict[int, list] = {}  # id -> [Event, message or None]
+        self.alive = True
+        self._reader = threading.Thread(target=self._read, daemon=True)
+
+    def start(self) -> None:
+        self._reader.start()
+
+    def call(self, method: str, params: dict, timeout: float = CALL_TIMEOUT):
+        rid = next(self._ids)
+        slot = [threading.Event(), None]
+        with self._lock:
+            if not self.alive:
+                raise Lost(False)
+            self._waiting[rid] = slot
+        try:
+            self.ws.send_json({"id": rid, "method": method, "params": params})
+        except ws.WSError:
+            with self._lock:
+                self._waiting.pop(rid, None)
+            self.close()
+            raise Lost(False)
+        if not slot[0].wait(timeout):
+            with self._lock:
+                self._waiting.pop(rid, None)
+            self._log("codex: %s got no answer in %.0f s; reconnecting", method, timeout)
+            self.close()
+            raise Lost(True)
+        msg = slot[1]
+        if msg is None:
+            raise Lost(True)
+        err = msg.get("error")
+        if err is not None:
+            raise RpcError(err.get("code"), str(err.get("message") or "error"))
+        return msg.get("result") or {}
+
+    def notify(self, method: str) -> None:
+        try:
+            self.ws.send_json({"method": method})
+        except ws.WSError:
+            self.close()
+            raise Lost(False)
+
+    def _read(self) -> None:
+        try:
+            while True:
+                msg = self.ws.recv_json(None)
+                if not isinstance(msg, dict):
+                    continue
+                method = msg.get("method")
+                if method is None:
+                    with self._lock:
+                        slot = self._waiting.pop(msg.get("id"), None)
+                    if slot is not None:
+                        slot[1] = msg
+                        slot[0].set()
+                elif "id" in msg:  # a request from the daemon: none is supported
+                    self.ws.send_json({"id": msg["id"], "error": {"code": -32601, "message": "not supported by mailbox"}})
+                else:
+                    try:
+                        self._on_note(method, msg.get("params") or {})
+                    except Exception:
+                        self._log("codex: notification %s failed:\n%s", method, traceback.format_exc())
+        except (ws.WSError, OSError, ValueError):
+            pass
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            was, self.alive = self.alive, False
+            waiting, self._waiting = self._waiting, {}
+        for slot in waiting.values():
+            slot[0].set()
+        if was:
+            self.ws.close()
+            self._on_lost(self)
+
+
+class _Turn(object):
+    def __init__(self):
+        self.users: List[tuple] = []  # (item id, clientId)
+        self.agents: "OrderedDict[str, tuple]" = OrderedDict()  # item id -> (phase, text)
+        self.done = False
+
+    def answer(self) -> str:
+        for phase, text in reversed(list(self.agents.values())):
+            if phase != "commentary" and text and text.strip():
+                return text
+        return frames.EMPTY_ANSWER
+
+
+class _Delivery(object):
+    def __init__(self, msg: Message):
+        self.msg = msg
+        self.cid = CLIENT_PREFIX + msg.id
+        self.turn_id: Optional[str] = None
+        self.taken = False
+        self.done = False
+        self.answered = False
+
+
+class _Thread(object):
+    def __init__(self, tid: str, now: float):
+        self.id = tid
+        self.followed = False  # registered as a session
+        self.subscribed = False
+        self.need_resume = True
+        self.next_try = 0.0
+        self.attempts = 0
+        self.busy = False
+        self.activity = "idle"
+        self.turn_id: Optional[str] = None  # the running turn, when known
+        self.name: Optional[str] = None
+        self.last_active = now
+        self.delivering = False
+        self.turns: Dict[str, _Turn] = {}
+        self.deliveries: Dict[str, _Delivery] = {}  # client id -> delivery
+        self.gone = False
+
+
+class CodexAdapter(object):
+    def __init__(
+        self,
+        registry: Registry,
+        store: MessageStore,
+        socket_path: Optional[str] = None,
+        log: Optional[Callable] = None,
+        on_end: Optional[Callable[[str], None]] = None,
+        poll: float = 5.0,
+        fast_polls: int = 6,
+        slow_retry: float = 30.0,
+        free_after: float = 30.0,
+        turn_timeout: float = 900.0,
+        retries: int = 5,
+        retry_delay: float = 3.0,
+        backoff=(1.0, 30.0),
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.reg = registry
+        self.store = store
+        self.socket_path = socket_path or default_socket_path()
+        self.log = log or (lambda *a: None)
+        self.on_end = on_end or (lambda tid: store.drop_for(tid, ENDED))
+        self.poll = poll
+        self.fast_polls = fast_polls
+        self.slow_retry = slow_retry
+        self.free_after = free_after
+        self.turn_timeout = turn_timeout
+        self.retries = retries
+        self.retry_delay = retry_delay
+        self.backoff = backoff
+        self.clock = clock
+        self._cond = threading.Condition()
+        self._threads: Dict[str, _Thread] = {}
+        self._closed: Dict[str, float] = {}  # thread id -> when thread/closed arrived
+        self._conn: Optional[_Conn] = None
+        self._kick = threading.Event()
+        self._stopped = threading.Event()
+        self._workers: List[threading.Thread] = []
+
+    # ---- public --------------------------------------------------------
+
+    def run(self) -> None:
+        delay = self.backoff[0]
+        failing = False
+        while not self._stopped.is_set():
+            try:
+                conn = self._open()
+            except (OSError, ws.WSError, socket.timeout, RpcError, Lost) as e:
+                if not failing:
+                    self.log("codex: cannot connect to %s: %s; retrying", self.socket_path, e)
+                    failing = True
+                self._stopped.wait(delay)
+                delay = min(delay * 2, self.backoff[1])
+                continue
+            failing = False
+            delay = self.backoff[0]
+            with self._cond:
+                if self._stopped.is_set():
+                    conn.close()
+                    break
+                self._conn = conn
+                for ts in self._threads.values():
+                    ts.need_resume, ts.next_try = True, 0.0
+                self._cond.notify_all()
+            self.log("codex: connected to %s", self.socket_path)
+            self._kick.set()
+            while not self._stopped.is_set() and conn.alive:
+                self._kick.wait(self.poll)
+                self._kick.clear()
+                if self._stopped.is_set() or not conn.alive:
+                    break
+                try:
+                    self._poll(conn)
+                except Lost:
+                    break
+                except RpcError as e:
+                    self.log("codex: poll failed: %s", e.message)
+                except Exception:
+                    self.log("codex: poll failed:\n%s", traceback.format_exc())
+            conn.close()
+            if not self._stopped.is_set():
+                self.log("codex: connection lost; reconnecting")
+                self._stopped.wait(self.backoff[0])
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self._kick.set()
+        with self._cond:
+            conn = self._conn
+            self._cond.notify_all()
+        if conn is not None:
+            conn.close()
+        me = threading.current_thread()
+        for w in list(self._workers):  # they put back what they hold before we return
+            if w is not me:
+                w.join(5)
+
+    def mark_answered(self, thread_id: str, message_id: str) -> bool:
+        """The agent answered this message itself (MCP send): nothing goes back at turn end."""
+        with self._cond:
+            ts = self._threads.get(thread_id)
+            d = ts.deliveries.get(CLIENT_PREFIX + message_id) if ts else None
+            if d is None:
+                return False
+            d.answered = True
+            return True
+
+    def awaiting_reply(self, thread_id: str) -> List[Message]:
+        """Messages handed to this thread (turn/start or turn/steer sent) whose turn has not ended yet."""
+        with self._cond:
+            ts = self._threads.get(thread_id)
+            if ts is None:
+                return []
+            return [d.msg for d in ts.deliveries.values() if not d.done]
+
+    # ---- connection ----------------------------------------------------
+
+    def _open(self) -> _Conn:
+        sock = ws.connect_unix(self.socket_path, timeout=10)
+        conn = _Conn(sock, self._on_note, self._on_lost, self.log)
+        conn.start()
+        try:
+            conn.call("initialize", {"clientInfo": CLIENT_INFO, "capabilities": None}, timeout=10)
+            conn.notify("initialized")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _on_lost(self, conn: _Conn) -> None:
+        with self._cond:
+            if self._conn is conn:
+                self._conn = None
+                for ts in self._threads.values():
+                    ts.subscribed = False
+                    ts.need_resume, ts.next_try = True, 0.0
+            self._cond.notify_all()
+        self._kick.set()
+
+    def _current(self) -> Optional[_Conn]:
+        c = self._conn
+        return c if c is not None and c.alive else None
+
+    # ---- polling and following -----------------------------------------
+
+    def _list(self, conn: _Conn) -> List[str]:
+        ids, cursor = [], None
+        while True:
+            params = {} if cursor is None else {"cursor": cursor}
+            r = conn.call("thread/loaded/list", params)
+            ids.extend(x for x in r.get("data") or [] if isinstance(x, str))
+            cursor = r.get("nextCursor")
+            if not cursor:
+                return ids
+
+    def _poll(self, conn: _Conn) -> None:
+        started = self.clock()
+        listed = set(self._list(conn))
+        now = self.clock()
+        ends, due, unsub, touch = [], [], [], []
+        with self._cond:
+            for tid in list(self._closed):
+                if now - self._closed[tid] > max(CLOSED_QUIET * self.poll, 0.2):
+                    del self._closed[tid]
+            for tid in listed:
+                if tid not in self._threads and tid not in self._closed:
+                    self._threads[tid] = _Thread(tid, now)
+            for ts in list(self._threads.values()):
+                if ts.id not in listed:
+                    if ts.followed:
+                        ends.append(ts)
+                    elif ts.last_active < started:
+                        del self._threads[ts.id]
+                    continue
+                if ts.followed:
+                    touch.append(ts.id)
+                if (not ts.followed or ts.need_resume) and ts.next_try <= now:
+                    due.append(ts)
+                elif (
+                    ts.followed
+                    and ts.subscribed
+                    and not ts.busy
+                    and not ts.delivering
+                    and not ts.deliveries
+                    and now - ts.last_active >= self.free_after
+                ):
+                    unsub.append(ts)
+        for ts in ends:
+            self._end(ts.id, "no longer loaded")
+        for tid in touch:
+            try:
+                self.reg.touch(tid)
+            except RegistryError:
+                pass
+        for ts in due:
+            self._follow(conn, ts)
+        for ts in unsub:
+            r = conn.call("thread/unsubscribe", {"threadId": ts.id})
+            with self._cond:
+                ts.subscribed = False
+                ts.turn_id = None
+                ts.turns.clear()  # no turn notifications reach us now; nothing of ours is in flight
+            self.log("codex: left %s (%s)", ts.id, r.get("status"))
+
+    def _resume(self, conn: _Conn, ts: _Thread, with_turns: bool = False) -> dict:
+        """thread/resume (subscribes); updates the thread's state from the answer."""
+        r = conn.call("thread/resume", {"threadId": ts.id, "excludeTurns": not with_turns})
+        th = r.get("thread") or {}
+        late = []
+        with self._cond:
+            ts.subscribed = True
+            ts.need_resume = False
+            ts.attempts = 0
+            ts.last_active = self.clock()
+            self._set_status(ts, th.get("status"))
+            for turn in th.get("turns") or []:
+                tid = turn.get("id")
+                if turn.get("status") == "inProgress":
+                    ts.turn_id = tid
+                    continue
+                waiting = [d for d in ts.deliveries.values() if d.turn_id == tid and not d.done]
+                if waiting:  # it ended while we were not connected
+                    self._ingest_items(ts, tid, turn.get("items") or [])
+                    late.append(tid)
+            for tid in late:
+                self._turn_done(ts, tid)
+            self._cond.notify_all()
+        return r
+
+    def _follow(self, conn: _Conn, ts: _Thread) -> None:
+        with self._cond:
+            with_turns = any(d.taken and not d.done for d in ts.deliveries.values())
+        try:
+            r = self._resume(conn, ts, with_turns)
+        except RpcError as e:
+            with self._cond:
+                ts.attempts += 1
+                ts.next_try = self.clock() + (self.poll if ts.attempts < self.fast_polls else self.slow_retry)
+            if ts.attempts == 1:
+                self.log("codex: cannot follow %s yet: %s", ts.id, e.message)
+            return
+        th = r.get("thread") or {}
+        cwd = r.get("cwd") or th.get("cwd") or ""
+        name = th.get("name")
+        with self._cond:
+            if ts.gone or self._threads.get(ts.id) is not ts:
+                return
+            first = not ts.followed
+            retitle = bool(name) and name != ts.name
+            if name:
+                ts.name = name
+        # registry calls outside our lock: register may run git
+        if first:
+            s = self.reg.register(ts.id, HARNESS, cwd, title=name or None)
+            self.log("codex: following %s as %s", ts.id, s.name)
+        else:
+            self.reg.register(ts.id, HARNESS, cwd)
+            if retitle:
+                self.reg.set_title(ts.id, name)
+        with self._cond:
+            gone = ts.gone
+            if not gone:
+                ts.followed = True
+                self._push_activity(ts)
+        if gone:  # thread/closed arrived while we registered it
+            if first:
+                self.reg.end(ts.id)
+                self.on_end(ts.id)
+            return
+        if first:
+            w = threading.Thread(target=self._worker, args=(ts,), daemon=True)
+            with self._cond:
+                self._workers = [x for x in self._workers if x.is_alive()] + [w]
+                w.start()  # under the lock: stop() never joins a thread not yet started
+
+    def _end(self, tid: str, why: str) -> None:
+        with self._cond:
+            ts = self._threads.pop(tid, None)
+            if ts is None:
+                return
+            ts.gone = True
+            self._closed[tid] = self.clock()
+            followed = ts.followed
+            self._cond.notify_all()
+        if followed:
+            try:
+                self.reg.end(tid)
+            except RegistryError:
+                pass
+            self.on_end(tid)
+            self.log("codex: %s ended (%s)", tid, why)
+
+    # ---- notifications (reader thread: never blocks on calls) -----------
+
+    def _thread_for(self, tid) -> Optional[_Thread]:
+        if not isinstance(tid, str):
+            return None
+        ts = self._threads.get(tid)
+        if ts is None and tid not in self._closed:
+            ts = self._threads[tid] = _Thread(tid, self.clock())
+        return ts
+
+    def _on_note(self, method: str, p: dict) -> None:
+        end = None
+        with self._cond:
+            if method == "thread/started":
+                ts = self._thread_for((p.get("thread") or {}).get("id"))
+                if ts is not None and not ts.followed:
+                    ts.next_try = 0.0
+                    self._kick.set()
+            elif method == "thread/status/changed":
+                ts = self._thread_for(p.get("threadId"))
+                if ts is not None:
+                    self._set_status(ts, p.get("status"))
+                    self._push_activity(ts)
+                    if not ts.followed:
+                        ts.next_try = 0.0
+                        self._kick.set()
+            elif method == "thread/closed":
+                end = p.get("threadId")
+            elif method == "thread/name/updated":
+                ts = self._threads.get(p.get("threadId"))
+                name = p.get("threadName")
+                if ts is not None and isinstance(name, str) and name and name != ts.name:
+                    ts.name = name
+                    if ts.followed:
+                        try:
+                            self.reg.set_title(ts.id, name)
+                        except RegistryError:
+                            pass
+            elif method == "turn/started":
+                ts = self._threads.get(p.get("threadId"))
+                turn = p.get("turn") or {}
+                if ts is not None and turn.get("id"):
+                    ts.turn_id = turn["id"]
+                    ts.turns.setdefault(turn["id"], _Turn())
+                    ts.busy = True
+                    ts.last_active = self.clock()
+                    if ts.activity == "idle":
+                        ts.activity = "running"
+                        self._push_activity(ts)
+            elif method == "turn/completed":
+                ts = self._threads.get(p.get("threadId"))
+                turn = p.get("turn") or {}
+                if ts is not None and turn.get("id"):
+                    self._ingest_items(ts, turn["id"], turn.get("items") or [])
+                    if ts.turn_id == turn["id"]:
+                        ts.turn_id = None
+                    ts.last_active = self.clock()
+                    self._turn_done(ts, turn["id"])
+            elif method in ("item/started", "item/completed"):
+                ts = self._threads.get(p.get("threadId"))
+                if ts is not None and p.get("turnId") and isinstance(p.get("item"), dict):
+                    self._ingest_items(ts, p["turnId"], [p["item"]], started=method == "item/started")
+            self._cond.notify_all()
+        if end is not None:
+            self._end(end, "thread/closed")
+
+    def _set_status(self, ts: _Thread, st) -> None:
+        if not isinstance(st, dict):
+            return
+        typ = st.get("type")
+        ts.busy = typ == "active"
+        if ts.busy:
+            ts.activity = "waiting" if st.get("activeFlags") else "running"
+        else:
+            ts.activity = "idle"
+            ts.turn_id = None
+        ts.last_active = self.clock()
+
+    def _push_activity(self, ts: _Thread) -> None:
+        if ts.followed:
+            try:
+                self.reg.set_activity(ts.id, ts.activity)
+            except RegistryError:
+                pass
+
+    def _ingest_items(self, ts: _Thread, turn_id: str, items, started: bool = False) -> None:
+        turn = ts.turns.get(turn_id)
+        if turn is None:
+            turn = ts.turns[turn_id] = _Turn()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            typ, iid = item.get("type"), item.get("id")
+            if typ == "userMessage":
+                cid = item.get("clientId")
+                if all(u[0] != iid for u in turn.users):
+                    turn.users.append((iid, cid))
+                d = ts.deliveries.get(cid) if isinstance(cid, str) else None
+                if d is not None:
+                    d.turn_id = turn_id
+                    d.taken = True
+            elif typ == "agentMessage" and iid is not None:
+                if started:
+                    turn.agents.setdefault(iid, (item.get("phase"), item.get("text") or ""))
+                else:
+                    turn.agents[iid] = (item.get("phase"), item.get("text") or "")
+
+    def _turn_done(self, ts: _Thread, turn_id: str) -> None:
+        turn = ts.turns.get(turn_id)
+        if turn is not None:
+            turn.done = True
+        mine = False
+        for d in ts.deliveries.values():
+            if d.turn_id == turn_id:
+                d.done = True
+                mine = True
+        if not mine:
+            ts.turns.pop(turn_id, None)
+
+    # ---- delivery ------------------------------------------------------
+
+    def _worker(self, ts: _Thread) -> None:
+        while not self._stopped.is_set() and not ts.gone:
+            m = self.store.next(ts.id, 0.5)
+            if m is None:
+                continue
+            if ts.gone:
+                return
+            if self._stopped.is_set():
+                self.store.requeue_front(m)
+                return
+            with self._cond:
+                ts.delivering = True
+            try:
+                self._deliver(ts, m)
+            except Exception:
+                self.log("codex: delivery of %s to %s failed:\n%s", m.id, ts.id, traceback.format_exc())
+            finally:
+                with self._cond:
+                    ts.delivering = False
+                    ts.last_active = self.clock()
+
+    def _input(self, m: Message) -> list:
+        shown = m.sender.name
+        text = frames.frame_reply(shown, m.text) if m.kind == "reply" else frames.frame_message(shown, m.text)
+        return [{"type": "text", "text": text, "text_elements": []}]
+
+    def _wait_ready(self, ts: _Thread, idle: bool) -> Optional[_Conn]:
+        """The connection once connected (and, with idle, the thread not busy); None when stopped or gone."""
+        with self._cond:
+            while True:
+                if self._stopped.is_set() or ts.gone:
+                    return None
+                conn = self._current()
+                if conn is not None and not (idle and ts.busy):
+                    return conn
+                self._cond.wait(0.5)
+
+    def _refuse(self, ts: _Thread, m: Message, reason: str) -> None:
+        self.store.report(ts.id, m.id, "refused", reason)
+        self.log("codex: message %s to %s refused: %s", m.id, ts.id, reason)
+
+    def _deliver(self, ts: _Thread, m: Message) -> None:
+        d = _Delivery(m)
+        if m.now and self._steer(ts, d):
+            self._await(ts, d)
+            return
+        errors = 0
+        while True:
+            conn = self._wait_ready(ts, idle=True)
+            if conn is None:
+                if not ts.gone:
+                    self.store.requeue_front(m)
+                return
+            try:
+                if not ts.subscribed:
+                    self._resume(conn, ts)
+                    with self._cond:
+                        if ts.busy:
+                            continue
+                with self._cond:
+                    ts.deliveries[d.cid] = d
+                conn.call("turn/start", {"threadId": ts.id, "input": self._input(m), "clientUserMessageId": d.cid})
+                break
+            except RpcError as e:
+                with self._cond:
+                    ts.deliveries.pop(d.cid, None)
+                errors += 1
+                if errors > self.retries:
+                    self._refuse(ts, m, "codex did not take the message: %s" % e.message)
+                    return
+                self.log("codex: delivery of %s to %s failed (%s); retrying", m.id, ts.id, e.message)
+                if self._stopped.wait(self.retry_delay):
+                    self.store.requeue_front(m)
+                    return
+            except Lost as e:
+                with self._cond:
+                    taken = d.taken
+                    if not taken:
+                        ts.deliveries.pop(d.cid, None)
+                if taken:
+                    break
+                if e.sent:
+                    self._refuse(ts, m, "the connection to codex was lost before the delivery was confirmed")
+                    return
+        self._await(ts, d)
+
+    def _steer(self, ts: _Thread, d: _Delivery) -> bool:
+        """--now on a running turn: turn/steer. False: deliver normally."""
+        conn = self._current()
+        if conn is None:
+            return False
+        with self._cond:
+            if not ts.busy:
+                return False
+            known = ts.subscribed and ts.turn_id is not None
+        try:
+            if not known:
+                self._resume(conn, ts, with_turns=True)
+            with self._cond:
+                turn_id = ts.turn_id
+                if not ts.busy or turn_id is None:
+                    return False
+                ts.deliveries[d.cid] = d
+            params = {
+                "threadId": ts.id,
+                "input": self._input(d.msg),
+                "clientUserMessageId": d.cid,
+                "expectedTurnId": turn_id,
+            }
+            r = conn.call("turn/steer", params)
+        except (RpcError, Lost) as e:
+            with self._cond:
+                if d.taken:
+                    return True
+                ts.deliveries.pop(d.cid, None)
+            if isinstance(e, Lost) and e.sent:
+                self._refuse(ts, d.msg, "the connection to codex was lost before the delivery was confirmed")
+                return True  # _await sees the refused state
+            self.log("codex: cannot steer %s (%s); delivering normally", ts.id, getattr(e, "message", e))
+            return False
+        with self._cond:
+            if d.turn_id is None and r.get("turnId"):
+                d.turn_id = r["turnId"]
+        return True
+
+    def _await(self, ts: _Thread, d: _Delivery) -> None:
+        m = d.msg
+        if m.state == "refused":
+            return
+        deadline = self.clock() + self.turn_timeout
+        try:
+            with self._cond:
+                while not d.taken and not ts.gone and not self._stopped.is_set():
+                    left = deadline - self.clock()
+                    if left <= 0:
+                        break
+                    self._cond.wait(min(left, 0.5))
+                taken = d.taken
+            if not taken:
+                if not ts.gone:
+                    self._refuse(ts, m, "codex did not confirm the delivery")
+                return
+            self.store.report(ts.id, m.id, "taken")
+            self.log("codex: message %s taken by %s", m.id, ts.id)
+            with self._cond:
+                while not d.done and not ts.gone and not self._stopped.is_set():
+                    left = deadline - self.clock()
+                    if left <= 0:
+                        break
+                    self._cond.wait(min(left, 0.5))
+                if not d.done:
+                    if not ts.gone and not self._stopped.is_set():
+                        self.log("codex: turn for message %s on %s did not end in time; no reply", m.id, ts.id)
+                    return
+                turn = ts.turns.get(d.turn_id) or _Turn()
+                merged = any(u[1] != d.cid for u in turn.users)
+                text = frames.MERGED_NOTICE if merged else turn.answer()
+                answered = d.answered
+            self._reply(ts, m, text, answered)
+        finally:
+            with self._cond:
+                ts.deliveries.pop(d.cid, None)
+                if d.turn_id is not None and not any(x.turn_id == d.turn_id for x in ts.deliveries.values()):
+                    t = ts.turns.get(d.turn_id)
+                    if t is not None and t.done:
+                        del ts.turns[d.turn_id]
+
+    def _reply(self, ts: _Thread, m: Message, text: str, answered: bool) -> None:
+        if m.kind == "reply" or m.sender.id is None or answered:
+            return
+        s = self.reg.get(ts.id)
+        me = Party(ts.id, s.name if s is not None else ts.id, HARNESS)
+        try:
+            r, _ = self.store.send(me, m.sender.id, text, "reply")
+            self.log("codex: reply %s from %s to %s", r.id, ts.id, m.sender.name)
+        except SendError as e:
+            self.log("codex: reply to %s from %s not sent: %s", m.sender.name, ts.id, e)

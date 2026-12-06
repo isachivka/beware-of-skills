@@ -16,7 +16,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from . import MIN_PROTOCOL, PROTOCOL, VERSION, client, frames, guard, paths
+from . import MIN_PROTOCOL, PROTOCOL, VERSION, client, codex, frames, guard, paths
 from .messages import Message, MessageStore, Party, SendError
 from .registry import NameRefused, NotFound, Registry, RegistryError, Session
 
@@ -278,12 +278,17 @@ class Server(object):
         ping_interval: float = PING_INTERVAL,
         tick_interval: float = TICK_INTERVAL,
         lock_wait: float = LOCK_WAIT,
+        codex_socket: Optional[str] = None,
+        codex_opts: Optional[dict] = None,
     ):
         self.dir = Path(state_dir)
         self._log_to_file = log
         self.ping_interval = ping_interval
         self.tick_interval = tick_interval
         self.lock_wait = lock_wait
+        self.codex_socket = codex_socket
+        self.codex_opts = dict(codex_opts or {})
+        self.adapter: Optional[codex.CodexAdapter] = None
         self.log = Log(None)
         self.port = 0
         self.token = ""
@@ -341,6 +346,14 @@ class Server(object):
             self.registry = Registry(self.dir)
             self.store = MessageStore(self.registry, self.dir, can_receive=self._can_receive)
             self.store.load()
+            self.adapter = codex.CodexAdapter(
+                self.registry,
+                self.store,
+                self.codex_socket or codex.default_socket_path(),
+                log=self.log,
+                on_end=self._ended,
+                **self.codex_opts
+            )
             self._bind()
             self.started_at = time.time()
             info = {"port": self.port, "pid": os.getpid(), "version": VERSION, "protocol": PROTOCOL}
@@ -351,7 +364,7 @@ class Server(object):
             raise
         self._started = True
         serve = [lambda srv=srv: srv.serve_forever(poll_interval=0.1) for srv in (self._tcp, self._unix)]
-        for target in serve + [self._tick_loop]:
+        for target in serve + [self._tick_loop, self.adapter.run]:
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
@@ -413,6 +426,7 @@ class Server(object):
                 return
             self.log("stopping")
             self._stopping.set()
+            self.adapter.stop()
             for s in (self._tcp, self._unix):
                 s.shutdown()
             self._close_listeners()
@@ -475,6 +489,7 @@ class Server(object):
             return 1 if sid in self._streams else 0
 
     def _can_receive(self, s: Session) -> Optional[str]:
+        # Codex sessions have no stream: the adapter delivers to them
         if s.harness == "claude-code" and self.streams_open(s.id) == 0:
             return frames.NO_STREAM.format(name=s.name)
         return None
@@ -503,8 +518,11 @@ class Server(object):
         text = body.get("text")
         if not isinstance(text, str):
             raise HttpError(400, "text must be a string")
+        now = body.get("now", False)
+        if not isinstance(now, bool):
+            raise HttpError(400, "now must be true or false")
         try:
-            m, note = self.store.send(sender, to, text, kind)
+            m, note = self.store.send(sender, to, text, kind, now=now)
         except SendError as e:
             raise HttpError(400, str(e))
         out = {"message_id": m.id}

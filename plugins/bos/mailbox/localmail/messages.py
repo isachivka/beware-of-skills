@@ -35,6 +35,7 @@ class Message:
     text: str
     state: str = "queued"
     reason: Optional[str] = None
+    now: bool = False  # mailbox send --now: steer a running Codex turn
 
     def to_json(self) -> dict:
         return {
@@ -45,6 +46,7 @@ class Message:
             "text": self.text,
             "state": self.state,
             "reason": self.reason,
+            "now": self.now,
         }
 
     @staticmethod
@@ -59,6 +61,7 @@ class Message:
             text=d["text"],
             state="queued" if state == "at-session" else state,
             reason=d.get("reason"),
+            now=bool(d.get("now", False)),
         )
 
 
@@ -120,7 +123,9 @@ class MessageStore:
 
     # ---- sending -----------------------------------------------------
 
-    def send(self, sender: Party, to_ref: str, text: str, kind: str) -> Tuple[Message, Optional[str]]:
+    def send(
+        self, sender: Party, to_ref: str, text: str, kind: str, now: bool = False
+    ) -> Tuple[Message, Optional[str]]:
         if kind not in KINDS:
             raise SendError("kind must be message or reply")
         if not text or not text.strip():
@@ -148,7 +153,7 @@ class MessageStore:
             else:
                 k = (target.id, _key(sender.id))
                 self._owed[k] = self._owed.get(k, 0) + 1
-            m = Message(uuid.uuid4().hex[:12], sender, target.id, kind, text)
+            m = Message(uuid.uuid4().hex[:12], sender, target.id, kind, text, now=bool(now))
             self._queues.setdefault(target.id, []).append(m)
             self._persist(target.id)
             self._cond.notify_all()
