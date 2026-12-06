@@ -66,9 +66,10 @@ prompt — text, then Enter alone:
 ```bash
 agtermctl session type --target "$AGTERM_SESSION_ID" --pane right "You are the reviewer paired with \
 the Claude session $P-claude in the other pane. Give this Lararium session the name $P-codex with \
-the lararium MCP tool name. Messages from that Claude arrive as Lararium messages: answer each one \
-only with the lararium tool send to $P-claude, then end your turn. You only read and answer; you do \
-not edit files, commit or run anything that changes state. Now reply READY."
+the lararium MCP tool name. Messages from that Claude arrive as Lararium messages. Answer each one in \
+your own final message of that turn: Lararium sends that answer back by itself. Never use the send \
+tool to answer, and never answer a reply or an acknowledgment: that starts a loop. You only read and \
+answer; you do not edit files, commit or run anything that changes state. Now reply READY."
 sleep 1; agtermctl session type --target "$AGTERM_SESSION_ID" --pane right $'\r'
 ```
 
@@ -79,7 +80,18 @@ A Codex registers with Lararium only once its first prompt runs; this one does i
 
 Send with the lararium MCP tool `send` (or `lar send "$P-codex" "<text>"`), then **end your turn**:
 the answer arrives as a prompt "Reply from <machine>:$P-codex via Lararium: …". Never poll, never
-sleep for it. Inside a flows step, end the turn with `flow wait --note "talking with codex"`; the
+sleep for it.
+
+How replies work, and why it matters: a message starts a turn in the receiver, and the final answer
+of that turn goes back to the sender by itself, as the reply. A reply never starts another reply.
+But a `send` called from inside a turn is a new message, and it does. So:
+
+- a reply you receive needs nothing back: act on it, or `send` the next question only when you
+  have one. Never `send` "thanks", "noted" or "OK";
+- when Codex messages you first ("Message from …-codex via Lararium"), answer in your own final
+  message, not with `send`;
+- tested 2026-12-06: a Codex told to answer with `send` and a Claude acknowledging each reply kept
+  each other busy until one was interrupted. Inside a flows step, end the turn with `flow wait --note "talking with codex"`; the
 reply wakes you.
 
 - Write in English and make each message stand alone: what to look at (paths, a commit range,
