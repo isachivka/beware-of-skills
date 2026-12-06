@@ -1,0 +1,47 @@
+{
+  "route": "POST /hook/codex",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "SessionStart registers an in-terminal Codex",
+      "request": {
+        "event": "SessionStart",
+        "thread_id": "dddddddd-0000-4000-8000-0000000000d1",
+        "cwd": "/w/delta",
+        "pid": 999999
+      },
+      "status": 200,
+      "response": {
+        "name": "delta",
+        "harness": "codex-hooked"
+      }
+    },
+    {
+      "title": "UserPromptSubmit marks it running",
+      "request": {
+        "event": "UserPromptSubmit",
+        "thread_id": "dddddddd-0000-4000-8000-0000000000d1",
+        "cwd": "/w/delta",
+        "pid": 999999
+      },
+      "status": 200,
+      "response": {
+        "name": "delta",
+        "harness": "codex-hooked"
+      }
+    },
+    {
+      "title": "not one of our events",
+      "request": {
+        "event": "PreToolUse",
+        "thread_id": "dddddddd-0000-4000-8000-0000000000d1",
+        "cwd": "/w/delta",
+        "pid": 999999
+      },
+      "status": 400,
+      "response": {
+        "error": "event must be one of SessionStart, UserPromptSubmit, Stop, SessionEnd"
+      }
+    }
+  ]
+}

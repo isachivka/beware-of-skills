@@ -8,7 +8,7 @@ from localmail import client, server
 from . import helpers
 from .helpers import FIXTURES, tcp
 
-# Every fixture file, in the order its examples are played. Task 9 adds mcp / hook-codex.
+# Every fixture file, in the order its examples are played.
 ORDER = [
     "m-register",
     "stream",
@@ -24,6 +24,8 @@ ORDER = [
     "m-sessions",
     "sessions",
     "status",
+    "hook-codex",
+    "mcp",
     "m-end",
     "shutdown",
 ]

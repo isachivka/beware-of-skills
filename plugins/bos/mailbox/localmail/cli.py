@@ -203,3 +203,9 @@ def main(argv=None, out=None, err=None, state_dir=None) -> int:
         return 0
     except KeyboardInterrupt:
         return 130
+
+
+from . import hook as _hook, mcp as _mcp  # noqa: E402
+
+register("mcp", _mcp.configure, _mcp.cmd_mcp)
+register("hook", _hook.configure, _hook.cmd_hook)

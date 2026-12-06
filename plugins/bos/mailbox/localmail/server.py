@@ -16,7 +16,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from . import MIN_PROTOCOL, PROTOCOL, VERSION, client, codex, frames, guard, paths
+from . import MIN_PROTOCOL, PROTOCOL, VERSION, client, codex, frames, guard, mcp, paths
 from .messages import Message, MessageStore, Party, SendError
 from .registry import NameRefused, NotFound, Registry, RegistryError, Session
 
@@ -37,6 +37,8 @@ RELOADED = "session reloaded before delivery"
 ENDED = "session ended before delivery"
 EVENT_ACTIVITY = {"turn-start": "running", "turn-end": "idle", "dialog-open": "waiting", "dialog-closed": "running"}
 EVENT_TYPES = tuple(EVENT_ACTIVITY) + ("title",)
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+HOOK_ACTIVITY = {"SessionStart": "idle", "UserPromptSubmit": "running", "Stop": "idle"}
 
 # Runs in its own session (setsid); forks once more so the server is no session leader and the
 # caller's child exits at once (nothing left to reap, no controlling terminal ever again).
@@ -196,10 +198,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return body
 
     def _send(self, status: int, body: Any, close: bool = False) -> None:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        """A JSON answer; body None sends no body at all (202 to an MCP notification)."""
+        data = b"" if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             if close:
                 self.send_header("Connection", "close")
@@ -289,6 +293,7 @@ class Server(object):
         self.codex_socket = codex_socket
         self.codex_opts = dict(codex_opts or {})
         self.adapter: Optional[codex.CodexAdapter] = None
+        self.mcp = mcp.McpService(self)
         self.log = Log(None)
         self.port = 0
         self.token = ""
@@ -324,6 +329,7 @@ class Server(object):
             "/send": ("POST", self._send),
             "/name": ("POST", self._name),
             "/tag": ("POST", self._tag),
+            "/hook/codex": ("POST", self._hook_codex),
             "/shutdown": ("POST", self._shutdown),
         }
 
@@ -473,6 +479,10 @@ class Server(object):
             if method != "GET":
                 raise HttpError(405, "use GET for %s" % path)
             return self._stream(urllib.parse.unquote(path[len("/stream/"):]), query, handler)
+        if listener == "unix" and path == "/mcp":
+            if method != "POST":
+                raise HttpError(405, "use POST for /mcp")
+            return self.mcp.handle(body or {})
         table = self._tcp_routes if listener == "tcp" else self._unix_routes
         entry = table.get(path)
         if entry is None:
@@ -670,6 +680,34 @@ class Server(object):
         r = _registry_call(self.registry.tag, _str(b, "ref"), _tags(b))
         return {"name": r.name, "tags": dict(r.tags)}
 
+    def _hook_codex(self, b, q):
+        """A Codex hook. A thread the adapter follows only gets its activity refreshed (the adapter is the source
+        of truth); any other thread is an in-terminal Codex, registered as codex-hooked with its codex pid."""
+        event = _str(b, "event")
+        if event not in HOOK_EVENTS:
+            raise HttpError(400, "event must be one of %s" % ", ".join(HOOK_EVENTS))
+        tid = _str(b, "thread_id")
+        cwd = _str(b, "cwd")
+        pid = b.get("pid")
+        if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0):
+            raise HttpError(400, "pid must be a positive integer or null")
+        s = self.registry.get(tid)
+        if s is not None and s.harness == "codex" and (not s.ended or event != "SessionStart"):
+            if not s.ended and event in HOOK_ACTIVITY:
+                self.registry.set_activity(tid, HOOK_ACTIVITY[event])
+            return {"name": s.name, "harness": s.harness}
+        if event == "SessionEnd":
+            if s is None:
+                return {}
+            if not s.ended:
+                _registry_call(self.registry.end, tid)
+                self._ended(tid)
+            return {"name": s.name, "harness": s.harness}
+        s = _registry_call(self.registry.register, tid, "codex-hooked", cwd, None, None, pid)
+        self.registry.set_activity(tid, HOOK_ACTIVITY[event])
+        self.log("codex hook %s: %s is %s (pid %s)", event, tid, s.name, pid)
+        return {"name": s.name, "harness": s.harness}
+
     def _shutdown(self, b, q):
         def later():
             time.sleep(0.1)  # let the answer go out first
@@ -785,8 +823,9 @@ def run(state_dir, log: bool = True, **kw) -> int:
     return 0
 
 
-def detach(state_dir) -> int:
-    """Start the server detached (own session, stdio to null, stderr to the log); pid of the one answering."""
+def detach(state_dir, wait: float = DETACH_WAIT) -> int:
+    """Start the server detached (own session, stdio to null, stderr to the log); pid of the one answering
+    within `wait` seconds (ServerError if none does: it may still come up)."""
     d = Path(state_dir)
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     errfd = os.open(str(d / "daemon.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -803,13 +842,13 @@ def detach(state_dir) -> int:
     finally:
         os.close(errfd)
     proc.wait()  # the intermediate child exits right after its fork
-    deadline = time.monotonic() + DETACH_WAIT
+    deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         st = client.ping(d, timeout=0.5)
         if st is not None:
             return int(st["pid"])
         time.sleep(0.05)
-    raise ServerError("mailbox server did not answer within %d s; see %s" % (DETACH_WAIT, d / "daemon.log"))
+    raise ServerError("mailbox server did not answer within %g s; see %s" % (wait, d / "daemon.log"))
 
 
 if __name__ == "__main__":
