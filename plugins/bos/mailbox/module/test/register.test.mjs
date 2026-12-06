@@ -15,7 +15,7 @@ import {
   MERGED_NOTICE,
   MAX_REPORTS,
 } from '../register.js'
-import { FakeHost, settle } from './fakehost.mjs'
+import { FakeHost, VERSION_FILE, settle } from './fakehost.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const framesPy = readFileSync(join(here, '../../localmail/frames.py'), 'utf8')
@@ -93,6 +93,24 @@ test('session.start registers with the guarded request and shows the name', asyn
   const names = host.registeredTools.map((t) => t.name).sort()
   assert.deepEqual(names, ['mailbox_name', 'mailbox_send', 'mailbox_sessions', 'mailbox_tag'])
   assert.ok(host.registeredTools.every((t) => t.isDeferred === false))
+})
+
+test('register sends module_version read from the plugin VERSION file', async () => {
+  const host = await started()
+  const [reg] = host.server.of('/m/register')
+  assert.equal(reg.body.module_version, readFileSync(VERSION_FILE, 'utf8').trim())
+  assert.match(reg.body.module_version, /^\d+\.\d+\.\d+$/)
+})
+
+test('without a VERSION file register still goes through, with no module_version', async () => {
+  const host = new FakeHost()
+  host.files.delete(`${host.root}/mailbox/VERSION`)
+  register(host.on)
+  await host.emit('session.start', { cwd: host.cwd, surface: 'terminal', isInteractive: true }, (e) => ({ cwd: e.cwd }))
+  await settle()
+  const [reg] = host.server.of('/m/register')
+  assert.ok(reg, 'registered')
+  assert.equal('module_version' in reg.body, false)
 })
 
 test('server unreachable: spawns `mailbox daemon --detach`, then registers', async () => {

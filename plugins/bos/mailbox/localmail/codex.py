@@ -281,6 +281,13 @@ class CodexAdapter(object):
             if w is not me:
                 w.join(5)
 
+    def status(self) -> dict:
+        """For /status and doctor: the control socket, whether we hold a connection, how many threads we follow."""
+        with self._cond:
+            followed = sum(1 for ts in self._threads.values() if ts.followed)
+            connected = self._current() is not None
+        return {"socket": self.socket_path, "connected": connected, "followed": followed}
+
     def mark_answered(self, thread_id: str, message_id: str) -> bool:
         """The agent answered this message itself (MCP send): nothing goes back at turn end."""
         with self._cond:

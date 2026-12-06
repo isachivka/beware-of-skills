@@ -4,8 +4,10 @@ Codex runs it with the hook's JSON on stdin (`session_id`, `cwd`, `hook_event_na
 codex process among its ancestors, posts {event, thread_id, cwd, pid} to POST /hook/codex and always exits 0
 within BUDGET seconds, printing nothing (Codex reads a hook's stdout and treats exit 2 as a block).
 """
+import io
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -56,11 +58,39 @@ def find_codex_pid(start: Optional[int] = None, ps: Callable = ps_parent, deadli
     return None
 
 
-def _payload(stdin) -> dict:
+STDIN_TIMEOUT = 1.0
+STDIN_MAX = 1 << 20
+
+
+def _read_stdin(stdin, timeout: float) -> str:
+    """All of stdin up to EOF, giving up after `timeout` seconds (Codex might keep it open)."""
+    try:
+        fd = stdin.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return stdin.read()
+    deadline = time.monotonic() + timeout
+    chunks, size = [], 0
+    while size < STDIN_MAX:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return ""  # incomplete: treat as no payload
+        ready, _, _ = select.select([fd], [], [], left)
+        if not ready:
+            return ""
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks).decode("utf-8")
+
+
+def read_payload(stdin, timeout: float = STDIN_TIMEOUT) -> dict:
+    """The hook's JSON object from stdin; {} when there is none, it is not JSON, or it does not come in time."""
     try:
         if stdin is None or stdin.isatty():
             return {}
-        d = json.loads(stdin.read() or "{}")
+        d = json.loads(_read_stdin(stdin, timeout) or "{}")
     except (OSError, ValueError, UnicodeDecodeError):
         return {}
     return d if isinstance(d, dict) else {}
@@ -68,7 +98,7 @@ def _payload(stdin) -> dict:
 
 def run(event: Optional[str], stdin=None, state_dir=None, budget: float = BUDGET) -> int:
     deadline = time.monotonic() + budget
-    payload = _payload(sys.stdin if stdin is None else stdin)
+    payload = read_payload(sys.stdin if stdin is None else stdin)
     event = event or payload.get("hook_event_name")
     tid = payload.get("session_id") or payload.get("thread_id")
     if event not in EVENTS or not isinstance(tid, str) or not tid:
@@ -98,16 +128,12 @@ def run(event: Optional[str], stdin=None, state_dir=None, budget: float = BUDGET
     return 0
 
 
-def configure(p) -> None:
-    p.description = "Codex hook: register an in-terminal Codex (reads the hook JSON on stdin; always exits 0)."
-    p.add_argument("harness", nargs="?")
-    p.add_argument("event", nargs="?")
-
-
-def cmd_hook(ns, out) -> int:
-    if ns.harness != "codex":
-        return 0
+def main(argv, state_dir=None) -> int:
+    """`mailbox hook <harness> <event> ...`, parsed by hand: any command line exits 0 (Codex reads non-zero as
+    a block), so a stray argument never stops the person's prompt."""
     try:
-        return run(ns.event, state_dir=ns.state_dir)
-    except Exception:
+        if len(argv) < 1 or argv[0] != "codex":
+            return 0
+        return run(argv[1] if len(argv) > 1 and not argv[1].startswith("-") else None, state_dir=state_dir)
+    except BaseException:
         return 0

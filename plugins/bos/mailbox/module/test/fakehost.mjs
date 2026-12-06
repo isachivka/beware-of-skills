@@ -1,3 +1,10 @@
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/** plugins/bos/mailbox/VERSION, as the real plugin root holds it. */
+export const VERSION_FILE = join(dirname(fileURLToPath(import.meta.url)), '../../VERSION')
+
 // A fake Claude Code `$` host for the mailbox module: hooks, a controllable clock, a fake
 // mailbox server behind `$.http.fetch`, fake `mailbox stream` children behind `$.process.spawn`,
 // and `$.prompt.submit` calls the test resolves by hand.
@@ -156,6 +163,7 @@ export class FakeHost {
     this.stateDir = '/home/me/.local/state/mailbox'
     this.transcript = '/home/me/.claude/projects/w/S1.jsonl'
     this.files = new Map()
+    this.files.set(`${root}/mailbox/VERSION`, readFileSync(VERSION_FILE, 'utf8'))
     this.hooks = []
     this.now = 0
     this.timers = []

@@ -14,9 +14,9 @@ import time
 import traceback
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from . import MIN_PROTOCOL, PROTOCOL, VERSION, client, codex, frames, guard, mcp, paths
+from . import MIN_PROTOCOL, PROTOCOL, VERSION, client, codex, frames, guard, mcp, newer, paths
 from .messages import Message, MessageStore, Party, SendError
 from .registry import NameRefused, NotFound, Registry, RegistryError, Session
 
@@ -39,6 +39,8 @@ EVENT_ACTIVITY = {"turn-start": "running", "turn-end": "idle", "dialog-open": "w
 EVENT_TYPES = tuple(EVENT_ACTIVITY) + ("title",)
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
 HOOK_ACTIVITY = {"SessionStart": "idle", "UserPromptSubmit": "running", "Stop": "idle"}
+REEXEC_DELAY = 0.2
+REEXEC_WANTED_ENV = "MAILBOX_REEXEC_WANTED"
 
 # Runs in its own session (setsid); forks once more so the server is no session leader and the
 # caller's child exits at once (nothing left to reap, no controlling terminal ever again).
@@ -284,6 +286,7 @@ class Server(object):
         lock_wait: float = LOCK_WAIT,
         codex_socket: Optional[str] = None,
         codex_opts: Optional[dict] = None,
+        reexec: Optional[List[str]] = None,
     ):
         self.dir = Path(state_dir)
         self._log_to_file = log
@@ -293,6 +296,10 @@ class Server(object):
         self.codex_socket = codex_socket
         self.codex_opts = dict(codex_opts or {})
         self.adapter: Optional[codex.CodexAdapter] = None
+        # argv to exec when a newer module registers: None = `<~/.local/bin/mailbox> daemon` if that exists, [] = never
+        self.reexec = reexec
+        self.reexec_pending: Optional[Tuple[List[str], str]] = None  # (argv, wanted version), set once
+        self._reexec_floor: Optional[str] = None  # a version an earlier re-exec wanted and did not reach
         self.mcp = mcp.McpService(self)
         self.log = Log(None)
         self.port = 0
@@ -348,6 +355,10 @@ class Server(object):
             if self._log_to_file:
                 self.log = Log(self.dir / "daemon.log")
             self.log("starting mailbox %s (pid %d, protocol %d)", VERSION, os.getpid(), PROTOCOL)
+            wanted = os.environ.pop(REEXEC_WANTED_ENV, None)
+            if wanted and newer(wanted, VERSION):
+                self._reexec_floor = wanted
+                self.log("re-exec did not reach %s (this is %s); not re-execing again for it", wanted, VERSION)
             self.token = guard.load_or_create_token(self.dir)
             self.registry = Registry(self.dir)
             self.store = MessageStore(self.registry, self.dir, can_receive=self._can_receive)
@@ -436,6 +447,7 @@ class Server(object):
             for s in (self._tcp, self._unix):
                 s.shutdown()
             self._close_listeners()
+            self.store.persist_all()
             info = paths.read_json(self.dir / "daemon.json", {})
             if isinstance(info, dict) and info.get("pid") == os.getpid():
                 try:
@@ -551,8 +563,34 @@ class Server(object):
         return s
 
     def _module_version(self, version: Optional[str]) -> None:
-        """The one place registration looks at the module's version (re-exec on a newer one: Task 10)."""
-        return None
+        """The one place registration looks at the module's version: a newer one than ours means the plugin was
+        updated, so the server stops (queues persisted) and run() re-execs it through the wrapper, which resolves
+        the newest installed copy. The register is answered first."""
+        if not newer(version, VERSION) or (self._reexec_floor and not newer(version, self._reexec_floor)):
+            return
+        argv = self._reexec_argv()
+        with self._lock:
+            if self.reexec_pending is not None or self._stopping.is_set():
+                return
+            if not argv:
+                if self._reexec_floor != version:
+                    self.log("module %s is newer than server %s; no wrapper to re-exec through", version, VERSION)
+                self._reexec_floor = version
+                return
+            self.reexec_pending = (argv, version)
+        self.log("module %s is newer than server %s: re-exec through %s", version, VERSION, " ".join(argv))
+
+        def later():
+            time.sleep(REEXEC_DELAY)  # let the register answer go out first
+            self.stop()
+
+        threading.Thread(target=later, daemon=True).start()
+
+    def _reexec_argv(self) -> List[str]:
+        if self.reexec is not None:
+            return list(self.reexec)
+        wrapper = Path.home() / ".local" / "bin" / "mailbox"
+        return [str(wrapper), "daemon"] if os.access(str(wrapper), os.X_OK) else []
 
     def _m_register(self, b, q):
         sid = _str(b, "session_id")
@@ -664,6 +702,7 @@ class Server(object):
             "port": self.port,
             "sessions": len(self.registry.live()),
             "started": self.started_at,
+            "codex": self.adapter.status(),
         }
 
     def _sessions(self, b, q):
@@ -820,6 +859,17 @@ def run(state_dir, log: bool = True, **kw) -> int:
     while not srv.stopped.wait(0.2):
         if got:
             srv.stop()
+    if srv.reexec_pending is not None and not got:
+        argv, wanted = srv.reexec_pending
+        env = dict(os.environ, MAILBOX_HOME=str(srv.dir))
+        env[REEXEC_WANTED_ENV] = wanted
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            os.execve(argv[0], argv, env)
+        except OSError as e:
+            sys.stderr.write("mailbox: re-exec through %s failed: %s\n" % (argv[0], e))
+            return 1  # under launchd, KeepAlive starts it again
     return 0
 
 

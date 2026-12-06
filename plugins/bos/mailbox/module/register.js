@@ -6,7 +6,6 @@
 // sessions / send / name / tag. Plain JavaScript, no build step: the host gives no Node APIs,
 // everything outside goes through `$`.
 
-export const MODULE_VERSION = '0.1.0'
 export const PROTOCOL = 1
 export const HEARTBEAT_MS = 5000
 export const STREAM_RESTART_MS = 3000
@@ -246,15 +245,29 @@ function createMailbox($) {
     return registering
   }
 
+  let moduleVersion // undefined: not read yet; null: no VERSION file
+  /** plugins/bos/mailbox/VERSION of this plugin copy: the server re-execs when it is newer than its own. */
+  async function readModuleVersion() {
+    if (moduleVersion === undefined) {
+      try {
+        moduleVersion = (await $.fs.read(`${$.plugin.root}/mailbox/VERSION`)).trim() || null
+      } catch {
+        moduleVersion = null
+      }
+    }
+    return moduleVersion
+  }
+
   async function registerOnce() {
     const body = {
       session_id: sid,
       harness: 'claude-code',
       cwd: await $.session.cwd(),
-      module_version: MODULE_VERSION,
       protocol,
       load_id: loadId,
     }
+    const version = await readModuleVersion()
+    if (version) body.module_version = version
     if (lastTitle) body.title = lastTitle
     let r = await post('/m/register', body)
     if (r.status === 409 && typeof r.data.max_protocol === 'number' && r.data.max_protocol !== protocol) {

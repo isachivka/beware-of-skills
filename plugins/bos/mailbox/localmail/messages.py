@@ -95,6 +95,12 @@ class MessageStore:
         data = {"queue": [m.to_json() for m in queue], "owed": owed}
         paths.atomic_write(self._path(sid), json.dumps(data, sort_keys=True).encode("utf-8"), fsync=True)
 
+    def persist_all(self) -> None:
+        """Write every session's queue (before the server stops or re-execs)."""
+        with self._cond:
+            for sid in set(self._queues) | {k[0] for k in self._owed}:
+                self._persist(sid)
+
     def load(self) -> None:
         with self._cond:
             self._queues, self._owed = {}, {}
