@@ -37,10 +37,14 @@ Check with `lar ls | grep "$P-"`.
 
 - **listed** — go to *Talk*.
 - **not listed, the right pane runs a shell or nothing** — start it (next section).
-- **not listed, a Codex already runs in the right pane** — it was started with `-c` overrides
-  (the person's `codex` alias adds one) or with `--no-daemon`, so it runs its own server and
-  Lararium cannot deliver to it ("only the person's prompt reaches it"). Ask the person to quit it
-  and let you start one as below; do not type into it.
+- **not listed, a Codex already runs in the right pane at an empty prompt** (a flows `peer` role
+  spawns one with no prompt) — it has not registered yet: type the first prompt from *Start it*
+  into it.
+
+A Codex the person started with `-c` overrides (their `codex` alias adds one) or `--no-daemon` runs
+its own server: it registers and can send, but Lararium cannot deliver to it, and `lar send` says
+"only the person's prompt reaches it". Then ask the person to quit it and let you start one as
+below; do not keep typing into it.
 
 ## Start it
 
