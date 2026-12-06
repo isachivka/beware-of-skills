@@ -22,6 +22,8 @@ and Codex CLI.
 | [cleanup](#cleanup)               | Tidy up after yourself and close your own agterm session                                     |
 | [agterm-ask](#agterm-ask)         | Ask a decision as a rich HTML page in an agterm overlay instead of AskUserQuestion           |
 | [lowkey](#lowkey)                 | Drive the lowkey browser from an agent: fill, click, upload, read a page as PDF, as the person |
+| [codex-proxy](#codex-proxy) (bosp) | An OpenAI-compatible localhost endpoint that runs on your ChatGPT/Codex subscription        |
+| [yt-dub](#yt-dub) (bosp)          | Yandex Russian voice-over for a YouTube video of any length, muxed in, optionally into Plex  |
 
 Requirements vary by skill and are listed per skill below; the agterm ones need
 [agterm](https://github.com/umputun/agterm) on macOS, the review ones need
@@ -38,6 +40,11 @@ This repo is a Claude Code plugin marketplace. The plugin you want is **bos**; a
 ```
 
 Skills then invoke as `/bos:<skill>`, e.g. `/bos:agent-pm`. `/plugin update` keeps them current.
+
+The plugin's `bin/` (`agterm-backup`, `agterm-fork`, `agterm-restart`, `agterm-archive`,
+`agterm-ask`) is on `PATH` inside a Claude Code session, so those commands run by name. The
+`install` subcommands that add agterm palette entries write wrappers to `~/.local/bin`; a wrapper
+resolves the newest copy in the plugin cache at call time, so it survives `/plugin update`.
 
 ### Codex
 
@@ -89,20 +96,22 @@ Reboot your Mac (for a macOS or [agterm](https://github.com/umputun/agterm) upda
 
 agterm already rebuilds the session tree on restart, but it re-runs `claude` *fresh*. This skill closes that gap: a Claude Code hook records each pane's live session id, and after a restart it types `claude --resume <id>` into each restored shell.
 
-Then wire the capture hook (once):
+Wire the capture hook once:
 
 ```bash
-python3 ~/.claude/skills/agterm-backup/agterm-backup install
+agterm-backup install
 ```
 
 **Paths:**
-- Skill files: `~/.claude/skills/agterm-backup/` — `agterm-backup` (CLI), `capture.py` (the hook), `SKILL.md`.
-- Hook: `install` adds `capture.py` to `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `Stop` in `~/.claude/settings.json` (it backs the file up to `settings.json.agterm-backup.bak` first and merges — your existing hooks are preserved).
-- State: `~/.agterm-backup/` — `live/<pane>-<role>.json` (per-pane hook captures), `snapshots/` (timestamped backups), `snapshot.json` (latest).
+- Skill files: `plugins/bos/skills/agterm-backup/` — `agterm-backup` (CLI), `capture.py` (the hook), `SKILL.md`. `install` also symlinks the CLI into `~/.local/bin`.
+- Hook: `install` adds `capture.py` to `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `Stop` in `~/.claude/settings.json` (it backs the file up to `settings.json.agterm-backup.bak` first and merges — your existing hooks are preserved), and lists `claude` and `codex` in agterm's `restore-denylist.conf` so a restored pane comes back as a plain shell to type into.
+- State: `~/.agterm-backup/` — `live/<pane>-<role>.json` (per-pane hook captures) with a `.history.jsonl` journal next to each, `snapshots/` (timestamped backups), `snapshot.json` (latest).
 
 **How it works:**
 - Every pane's `AGTERM_SESSION_ID` is stable across a restart (agterm restores the tree keyed by persisted UUIDs), so it's the join key.
 - A running claude session's id isn't readable from outside — the hook receives the exact `session_id` on stdin and maps it to the pane. Claude Code re-reads hooks per event, so a freshly-installed hook even captures already-running sessions on their next activity.
+- The hook also records the agent's real cwd, so a session that moved into a git worktree is resumed there (`cd <dir> && claude --resume …`).
+- A pane made by `agterm-fork` runs `claude --resume <parent> --fork-session`, so its argv names the parent. The hook records the parent as `fork_of`; a fork that never got a prompt has no transcript yet and is restored as a fresh fork of the parent, marked `[unused fork of …]` in the plan.
 - One-shot bonus: `snap --harvest` reads a `Session ID:` line from a pane's `/status` scrollback (validated against a real transcript) to capture sessions that were running before the hook existed.
 
 **Reboot workflow:**
@@ -115,7 +124,7 @@ agterm-backup restore --dry-run # review
 agterm-backup restore           # type `claude --resume <id>` into each restored pane
 ```
 
-`restore` skips panes that aren't present or already have claude running, so it's safe to run twice. Preserved flags (e.g. `--dangerously-skip-permissions`) are re-applied on resume.
+`restore` skips panes that aren't present or already have claude running, so it's safe to run twice. Preserved flags (e.g. `--dangerously-skip-permissions`) are re-applied on resume. `agterm-backup timer install` puts `snap` on a launchd schedule (every 15 minutes by default).
 
 **Requires:** [agterm](https://github.com/umputun/agterm) (`agtermctl` on PATH) and Claude Code. macOS.
 
@@ -176,11 +185,11 @@ what it should do — and the original session carries on untouched.
 
 ```bash
 agterm-fork                # fork the current pane
+agterm-fork <pane-id> [left|right]   # fork any pane (what the palette entry calls)
+agterm-fork --dry-run      # print the plan, create nothing
 agterm-fork install        # add "Fork session" to agterm's command palette (cmd+ctrl+a>f)
+agterm-fork uninstall
 ```
-
-The plugin puts these commands on `PATH` inside a Claude Code session, so `agterm-fork
-install` runs as-is once the plugin is installed.
 
 `install` writes a wrapper to `~/.local/bin` and a managed block in `keymap.conf`, so you
 can fork whatever session the cursor is on without going through Claude at all. The wrapper
@@ -191,7 +200,8 @@ A resumed claude first asks whether to replay the full session or just a summary
 answers "full session" for you, after waiting out the boot.
 
 Works only inside agterm, and only alongside `agterm-backup`: a session cannot know its own
-claude id, so it is read from the live record that skill's hook writes.
+claude id, so it is read from the live record that skill's hook writes. Forking a fork that was
+never used forks its parent instead, since the untouched fork has no transcript of its own.
 
 **Triggers:** `/bos:agterm-fork`, "fork this session", "continue this in a sibling tab".
 
@@ -254,7 +264,12 @@ agterm-archive install    # palette: Archive workspace (cmd+ctrl+a>a), Archive s
 A single session can be parked on its own — it remembers which workspace it came from and
 goes back there, recreating the workspace if it is gone. The restore entry lists both kinds
 in agterm's native fuzzy picker, so parking and un-parking never needs a Claude session at
-all.
+all. A name already in the archive is saved as `<name>_1`, `_2`, … (`--force` overwrites);
+`--keep` snapshots without closing. An `agterm-fork` pane that was never used is archived with
+its parent's id and comes back as a fresh fork of the parent.
+
+Archives live in `~/.agterm-backup/archives/`, the run log in `~/.agterm-backup/archive.log`.
+Session ids come from the `agterm-backup` hook; without it an agent pane comes back as a shell.
 
 For projects that are done for now but not done for good, and shouldn't sit in your sidebar
 in the meantime. Complements `agterm-backup` rather than overlapping it: backup covers what
@@ -292,9 +307,19 @@ a comparison table). `agterm-ask body.html --title "…"` serves it on 127.0.0.1
 an overlay. The user picks an option, can add a comment, and the answer comes back as JSON on stdout:
 exit 0 with `{"choice": [...], "note": "..."}`, either from Answer or when the page is closed
 after picking (every change is saved as a draft), or exit 3 if it was closed with nothing picked. The page follows the terminal theme.
+Exit 2 means the overlay did not open and exit 4 that another overlay is already open on the
+session; either way the agent asks in plain chat. The page opens quietly with a desktop
+notification; `--follow` brings it up at once when the user is waiting on the question. Run it in
+the background: it blocks until the user answers.
+
 Inside agterm a PreToolUse hook (`plugins/bos/hooks/hooks.json`) denies AskUserQuestion and points
 the agent here; outside agterm it does nothing. To keep AskUserQuestion, set `"BOS_ASK_HOOK": "0"`
-under `env` in `~/.claude/settings.json`.
+under `env` in `~/.claude/settings.json`. A plain yes/no is still asked in chat.
+
+**Requires:** [agterm](https://github.com/umputun/agterm) (`agtermctl` on PATH), Python 3.
+
+**Triggers:** any real decision inside agterm (`AGTERM_ENABLED=1`), `/bos:agterm-ask`, "explain
+the options in a page".
 
 ### lowkey
 
@@ -311,7 +336,9 @@ never retries a click.
 
 ### cleanup
 
-`/bos:cleanup` — one line to the agent: "Clean up after yourself and close your session /agterm". Manual only.
+`/bos:cleanup` — one line to the agent: "Clean up after yourself and close your session /agterm".
+The agent stops what it started, removes its temporary files and closes its own agterm session.
+Manual only (`disable-model-invocation`): the model never picks it up by itself.
 
 ## Skills — `bosp`
 
