@@ -208,7 +208,7 @@ def main(argv=None, out=None, err=None, state_dir=None) -> int:
 
 
 # Imported last: these modules import cli's neighbours (client, server) and register into _extra.
-from . import hook as _hook, mcp as _mcp, setup as _setup  # noqa: E402
+from . import hook as _hook, mcp as _mcp, selftest as _selftest, setup as _setup  # noqa: E402
 
 
 def _configure_hook(p) -> None:
@@ -221,3 +221,4 @@ register("hook", _configure_hook, lambda ns, out: _hook.main(ns.args, state_dir=
 register("setup", _setup.configure_setup, _setup.cmd_setup)
 register("autostart", _setup.configure_autostart, _setup.cmd_autostart)
 register("doctor", _setup.configure_doctor, _setup.cmd_doctor)
+register("selftest", _selftest.configure, _selftest.cmd_selftest)
