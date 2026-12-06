@@ -89,7 +89,7 @@ test('session.start registers with the guarded request and shows the name', asyn
   assert.equal(reg.body.cwd, '/w/alpha')
   assert.equal(reg.body.protocol, 1)
   assert.equal(typeof reg.body.load_id, 'string')
-  assert.match(host.statusLine, /alpha/)
+  assert.ok(!host.statusLine)
   const names = host.registeredTools.map((t) => t.name).sort()
   assert.deepEqual(names, ['mailbox_name', 'mailbox_send', 'mailbox_sessions', 'mailbox_tag'])
   assert.ok(host.registeredTools.every((t) => t.isDeferred === false))
@@ -123,7 +123,7 @@ test('server unreachable: spawns `mailbox daemon --detach`, then registers', asy
   const detach = host.runs.find((r) => r.argv[1] === 'daemon')
   assert.deepEqual(detach.argv, ['/plug/bin/mailbox', 'daemon', '--detach'])
   assert.equal(host.server.of('/m/register').length, 1)
-  assert.match(host.statusLine, /alpha/)
+  assert.ok(!host.statusLine)
 })
 
 test('server stays unreachable: status says so', async () => {
@@ -153,7 +153,7 @@ test('409 on register: retries with max_protocol', async () => {
   assert.equal(regs.length, 2)
   assert.equal(regs[0].body.protocol, 1)
   assert.equal(regs[1].body.protocol, 0)
-  assert.match(host.statusLine, /alpha/)
+  assert.ok(!host.statusLine)
 })
 
 test('heartbeat every 5 s; 404 means register again', async () => {
@@ -500,7 +500,7 @@ test('tools: sessions, name, tag; unknown tools pass through', async () => {
   assert.equal(host.server.of('/m/sessions')[0].query, 'session_id=S1')
   const nm = await host.tool('name', { name: 'reviewer' })
   assert.equal(nm.result, 'named reviewer')
-  assert.match(host.statusLine, /reviewer/)
+  assert.ok(!host.statusLine)
   const tg = await host.tool('tag', { tags: { team: 'jsf' } })
   assert.match(tg.result, /team=jsf/)
   const other = await host.emit('tool.call', { tool: 'Bash', command: 'ls' }, () => ({ result: 'core' }))
@@ -521,7 +521,7 @@ test('server moved to another port: the next heartbeat registers there at once',
   await host.advance(5000)
   const regs = host.server.of('/m/register')
   assert.equal(regs.length, 2)
-  assert.match(host.statusLine, /alpha/)
+  assert.ok(!host.statusLine)
 })
 
 test('server gone for good: status turns to not reachable', async () => {
@@ -542,15 +542,12 @@ test('dialog open and closed are reported from session.state', async () => {
   assert.deepEqual(ev, ['dialog-open', 'dialog-closed'])
 })
 
-test('the status line follows a rename the server answers (title-driven)', async () => {
+test('a healthy session shows no status line, and a cleared problem leaves none', async () => {
   const host = await started()
   host.server.renameOnTitle = (title) => title.toLowerCase().replace(/\s+/g, '-')
   host.files.set(host.transcript, '{"type":"ai-title","aiTitle":"Fix Parser","sessionId":"S1"}\n')
   await host.advance(5000)
-  assert.equal(host.statusLine, 'mailbox: fix-parser')
-  host.server.nextName = 'renamed-elsewhere' // e.g. `mailbox name` from the CLI
-  await host.advance(5000)
-  assert.equal(host.statusLine, 'mailbox: renamed-elsewhere')
+  assert.ok(!host.statusLine, `no status expected, got ${host.statusLine}`)
 })
 
 test('after /clear, an unconfirmed report goes out under the session it belongs to', async () => {
