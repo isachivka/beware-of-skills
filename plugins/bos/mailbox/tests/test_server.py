@@ -5,9 +5,10 @@ import stat
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
-from localmail import PROTOCOL, VERSION, client, guard, paths, registry, server
+from localmail import PROTOCOL, VERSION, cli, client, guard, paths, registry, server
 from localmail.client import ClientError
 
 from . import helpers
@@ -601,6 +602,27 @@ class ProcessTest(unittest.TestCase):
         os.close(fd)
         self.assertTrue(wait_for(lambda: (d / "daemon.json").exists(), 5))
 
+    def test_takeover_replaces_a_running_server(self):
+        # launchd's instance must own the server: a detached one a client started while launchd restarted
+        # it is asked to stop, else launchd's instance exits 0 and launchd stops tracking the server
+        d = helpers.tmpdir(self)
+        old = server.detach(d)
+        self.addCleanup(helpers.kill_pid, old)
+        p = helpers.spawn(d, takeover=True)
+        self.addCleanup(helpers.kill, p)
+        self.assertTrue(wait_for(lambda: (client.ping(d) or {}).get("pid") == p.pid, 10))
+        self.assertTrue(wait_for(lambda: not _alive(old), 5))
+        self.assertIn("asked the running server", (d / "daemon.log").read_text())
+
+    def test_without_takeover_a_second_server_leaves(self):
+        d = helpers.tmpdir(self)
+        old = server.detach(d)
+        self.addCleanup(helpers.kill_pid, old)
+        p = helpers.spawn(d)
+        self.addCleanup(helpers.kill, p)
+        self.assertEqual(p.wait(10), 0)
+        self.assertEqual(client.ping(d)["pid"], old)
+
     def test_detach_and_ensure_running(self):
         d = helpers.tmpdir(self)
         pid = server.detach(d)
@@ -749,6 +771,15 @@ class CliTests(unittest.TestCase):
         client.call("POST", "/shutdown", {}, state_dir=self.dir)
         self.assertEqual(p.wait(10), 0)
 
+    def test_daemon_under_launchd_takes_over(self):
+        seen = []
+        with mock.patch.object(server, "run", lambda sd, **kw: seen.append(kw) or 0):
+            with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "local.mailbox"}):
+                self.assertEqual(cli.main(["daemon"], state_dir=self.dir), 0)
+            with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+                self.assertEqual(cli.main(["daemon"], state_dir=self.dir), 0)
+        self.assertEqual([k.get("takeover") for k in seen], [True, False])
+
     def test_daemon_stop_and_detach(self):
         rc, out, err = self.mb("daemon", "--detach")
         self.assertEqual(rc, 0, err)
@@ -757,6 +788,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.mb("daemon", "stop")[0], 0)
         self.assertTrue(wait_for(lambda: client.ping(self.dir) is None))
         self.assertEqual(self.mb("daemon", "stop")[0], 0)  # idempotent
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:  # a zombie child of this process still answers kill(0)
+        return os.waitpid(pid, os.WNOHANG) == (0, 0)
+    except ChildProcessError:
+        return True
 
 
 if __name__ == "__main__":

@@ -80,7 +80,6 @@ def fake_codex_list(calls=None, fail=None):
 class VersionTests(unittest.TestCase):
     def test_version_comes_from_the_version_file(self):
         self.assertEqual(VERSION, (BOS / "mailbox" / "VERSION").read_text().strip())
-        self.assertEqual(VERSION, "0.1.0")
 
     def test_semver_compare(self):
         self.assertEqual(version_tuple("1.2"), (1, 2, 0))
