@@ -174,7 +174,7 @@ def main():
             seen = True
         elif seen or time.time() - start >= SEEN_TIMEOUT:
             d = server.draft
-            if d and (d["choice"] or d.get("note", "").strip()):
+            if d and any(v if k == "choice" else str(v).strip() for k, v in d.items()):
                 print(json.dumps(d, ensure_ascii=False))  # picked, then closed without Answer
                 return
             print(json.dumps({"dismissed": True}))

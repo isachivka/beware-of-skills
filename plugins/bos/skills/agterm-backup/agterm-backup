@@ -855,13 +855,27 @@ def _tree_panes(tree):
                 "workspace_name": ws.get("name"), "title": sn.get("title") or "",
                 "cwd": sn.get("cwd") or "", "foreground": sn.get("foreground") or [],
             }
-            if sn.get("split"):
+            # a hidden right half reports split: false but its surface is still there
+            if sn.get("split") or any(s.get("kind") == "right" for s in sn.get("surfaces") or []):
                 out[(pid, "right")] = {
                     "workspace_name": ws.get("name"), "title": sn.get("title") or "",
                     "cwd": sn.get("splitCwd") or sn.get("cwd") or "",
                     "foreground": sn.get("splitForeground") or [],
                 }
     return out
+
+
+def pane_for(key, recs, panes):
+    """The tree pane a record belongs to, or None. A split's right-hand agent keeps
+    AGTERM_PANE=right in its env for life; close the left half and agterm renames the
+    survivor to left, so the record matches nothing. With no right half left in the
+    tree and no record of the left one's own, the record can only be the left one's."""
+    if key in panes:
+        return key
+    pid, role = key
+    if role == "right" and (pid, "left") in panes and (pid, "left") not in recs:
+        return (pid, "left")
+    return None
 
 
 def collect_records(cutoff=None):
@@ -939,7 +953,10 @@ def cmd_restore(args):
 
     plan = []
     for key, r in recs.items():
+        key = pane_for(key, recs, panes)
         meta = panes.get(key)
+        if key:
+            r["pane_role"] = key[1]         # type into the pane it lives in now
         if meta is None:
             plan.append((r, None, None, "SKIP: pane no longer in the tree"))
             continue
