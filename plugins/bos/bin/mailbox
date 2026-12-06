@@ -6,16 +6,7 @@ import sys
 _here = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(_here, "..", "mailbox"))
 
-from localmail import VERSION  # noqa: E402
-
-
-def main(argv):
-    if argv[:1] == ["--version"]:
-        print("mailbox " + VERSION)
-        return 0
-    sys.stderr.write("usage: mailbox --version\n")
-    return 2
-
+from localmail import cli  # noqa: E402
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(cli.main(sys.argv[1:]))

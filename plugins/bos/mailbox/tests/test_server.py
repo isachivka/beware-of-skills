@@ -515,5 +515,141 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(client.call("GET", "/status", state_dir=d)["pid"], st["pid"])
 
 
+class CliTests(unittest.TestCase):
+    """bin/mailbox end to end against a server spawned under a temp MAILBOX_HOME."""
+
+    BIN = str(Path(helpers.PKG).parent / "bin" / "mailbox")
+
+    def setUp(self):
+        self.dir = helpers.tmpdir(self)
+        self.addCleanup(self.stop_server)
+
+    def stop_server(self):
+        st = client.ping(self.dir)
+        if st:
+            helpers.kill_pid(st["pid"])
+
+    def mb(self, *args):
+        import subprocess
+        import sys
+
+        env = dict(os.environ, MAILBOX_HOME=str(self.dir))
+        r = subprocess.run([sys.executable, self.BIN] + list(args), env=env, capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout, r.stderr
+
+    def register(self, sid, cwd, **kw):
+        token = (self.dir / "token").read_text().strip()
+        port = client.call("GET", "/status", state_dir=self.dir)["port"]
+        st, r = tcp(port, token, "POST", "/m/register", reg_body(sid, cwd, **kw))
+        self.assertEqual(st, 200, r)
+        return r["name"]
+
+    def test_version(self):
+        self.assertEqual(self.mb("--version"), (0, "mailbox %s\n" % VERSION, ""))
+
+    def test_usage_exit_2(self):
+        self.assertEqual(self.mb()[0], 2)
+        self.assertEqual(self.mb("send", "x")[0], 2)
+        self.assertEqual(self.mb("bogus")[0], 2)
+
+    def test_client_command_starts_server(self):
+        self.assertIsNone(client.ping(self.dir))
+        rc, out, err = self.mb("status")
+        self.assertEqual(rc, 0, err)
+        st = client.ping(self.dir)
+        self.assertIsNotNone(st)
+        for word in ("pid: %d" % st["pid"], "version: " + VERSION, "protocol: %d" % PROTOCOL, "port: %d" % st["port"], "sessions: 0"):
+            self.assertIn(word, out)
+
+    def test_send_queued_and_stream(self):
+        self.mb("status")
+        name = self.register(A, "/tmp/a", title="Hello")
+        stream = client.stream(A, "L1", state_dir=self.dir)
+        self.addCleanup(stream.close)
+        rd = StreamReader(stream)
+        rc, out, err = self.mb("send", name, "hi", "there")
+        self.assertEqual(rc, 0, err)
+        self.assertRegex(out, r"^queued for %s \([^)]+\)\n" % name)
+        self.assertTrue(wait_for(lambda: rd.messages()))
+        self.assertEqual(rd.messages()[0]["text"], "hi there")
+
+    def test_send_unknown_exit_1_lists_live(self):
+        self.mb("status")
+        name = self.register(A, "/tmp/a")
+        rc, out, err = self.mb("send", "nobody", "hi")
+        self.assertEqual(rc, 1)
+        self.assertIn(name, err)
+
+    def test_ls_columns_and_offline(self):
+        self.mb("status")
+        name = self.register(A, "/tmp/a", title="T1")
+        rc, out, _ = self.mb("ls")
+        self.assertEqual(out.splitlines()[0].split(), ["NAME", "HARNESS", "ACTIVITY"])
+        self.assertIn(name, out)
+        self.assertIn("idle", out)
+        rc, out, _ = self.mb("ls", "-l")
+        self.assertEqual(out.splitlines()[0].split(), ["NAME", "HARNESS", "ACTIVITY", "FOLDER", "TITLE", "TAGS"])
+        self.assertIn("T1", out)
+        self.assertIn("/tmp/a", out)
+
+    def test_ls_shows_offline(self):
+        import io
+        from unittest import mock
+
+        from localmail import cli
+
+        view = {"name": "x", "harness": "codex", "activity": "idle", "live": False, "tags": {}, "cwd": "/c", "title": None}
+        out = io.StringIO()
+        with mock.patch.object(client, "ensure_running"), mock.patch.object(client, "call", return_value={"sessions": [view]}):
+            self.assertEqual(cli.main(["ls"], out=out), 0)
+        self.assertEqual(out.getvalue().splitlines()[1].split(), ["x", "codex", "offline"])
+
+    def test_name_tag_and_ls_filter(self):
+        self.mb("status")
+        name = self.register(A, "/tmp/a")
+        self.register(B, "/tmp/b")
+        rc, out, err = self.mb("name", name, "alpha")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.mb("tag", "alpha", "team=x", "k=v")
+        self.assertEqual(rc, 0, err)
+        rc, out, _ = self.mb("ls", "-l", "--tag", "team=x")
+        self.assertIn("alpha", out)
+        self.assertEqual(len(out.strip().splitlines()), 2)
+        self.assertIn("k=v,team=x", out)
+        self.assertEqual(self.mb("tag", "alpha", "oops")[0], 2)
+        self.assertEqual(self.mb("name", "nobody", "z")[0], 1)
+
+    def test_stream_stale_load_exits_nonzero(self):
+        self.mb("status")
+        self.register(A, "/tmp/a", load="L2")
+        rc, out, err = self.mb("stream", A, "--load", "L1")
+        self.assertEqual(rc, 1)
+        self.assertNotEqual(err, "")
+
+    def test_stream_prints_ndjson_until_server_ends(self):
+        self.mb("status")
+        self.register(A, "/tmp/a")
+        import subprocess
+        import sys
+
+        env = dict(os.environ, MAILBOX_HOME=str(self.dir))
+        p = subprocess.Popen([sys.executable, self.BIN, "stream", A, "--load", "L1"], env=env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.kill)
+        self.addCleanup(p.stdout.close)
+        first = json.loads(p.stdout.readline())  # a ping arrives at once, flushed
+        self.assertEqual(first["type"], "ping")
+        client.call("POST", "/shutdown", {}, state_dir=self.dir)
+        self.assertEqual(p.wait(10), 0)
+
+    def test_daemon_stop_and_detach(self):
+        rc, out, err = self.mb("daemon", "--detach")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNotNone(client.ping(self.dir))
+        self.assertIn("listening", self.mb("daemon", "--log")[1])
+        self.assertEqual(self.mb("daemon", "stop")[0], 0)
+        self.assertTrue(wait_for(lambda: client.ping(self.dir) is None))
+        self.assertEqual(self.mb("daemon", "stop")[0], 0)  # idempotent
+
+
 if __name__ == "__main__":
     unittest.main()
