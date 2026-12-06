@@ -1,12 +1,15 @@
 """The `mailbox` command. Exit codes: 0 ok, 1 user error (message on stderr), 2 usage."""
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Callable, Dict, List
 
 from . import VERSION, client, paths, server
 from .client import ClientError
+
+AUTOSTART_LABEL = "local.mailbox"  # setup.LABEL; launchd sets XPC_SERVICE_NAME to it
 
 
 class UsageError(Exception):
@@ -110,7 +113,9 @@ def cmd_daemon(ns, out) -> int:
     if ns.detach:
         out.write("mailbox server running (pid %d)\n" % server.detach(sd))
         return 0
-    return server.run(sd, log=True)
+    # launchd's instance owns the server: one a client started while launchd restarted it is replaced,
+    # otherwise this one exits 0 and launchd (KeepAlive on failure only) stops running it
+    return server.run(sd, log=True, takeover=os.environ.get("XPC_SERVICE_NAME") == AUTOSTART_LABEL)
 
 
 def cmd_stream(ns, out) -> int:

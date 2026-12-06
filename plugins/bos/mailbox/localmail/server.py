@@ -41,6 +41,7 @@ EVENT_TYPES = tuple(EVENT_ACTIVITY) + ("title",)
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
 HOOK_ACTIVITY = {"SessionStart": "idle", "UserPromptSubmit": "running", "Stop": "idle"}
 REEXEC_DELAY = 0.2
+TAKEOVER_TRIES = 5  # a client may start yet another server in the gap; ask each one
 SLEPT_GAP = 60.0  # no tick for this long: the machine slept
 REEXEC_WANTED_ENV = "MAILBOX_REEXEC_WANTED"
 REEXEC_LOCK_ENV = "MAILBOX_REEXEC_LOCK_FD"  # daemon.lock held across a re-exec: no other server starts in the gap
@@ -290,12 +291,14 @@ class Server(object):
         codex_socket: Optional[str] = None,
         codex_opts: Optional[dict] = None,
         reexec: Optional[List[str]] = None,
+        takeover: bool = False,
     ):
         self.dir = Path(state_dir)
         self._log_to_file = log
         self.ping_interval = ping_interval
         self.tick_interval = tick_interval
         self.lock_wait = lock_wait
+        self.takeover = takeover  # launchd's instance: a server already running is asked to stop, not obeyed
         self.codex_socket = codex_socket
         self.codex_opts = dict(codex_opts or {})
         self.adapter: Optional[codex.CodexAdapter] = None
@@ -415,6 +418,7 @@ class Server(object):
             return
         fd = os.open(str(self.dir / "daemon.lock"), os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + self.lock_wait
+        asked = 0
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -425,6 +429,20 @@ class Server(object):
                     os.close(fd)
                     raise ServerError("cannot lock %s: %s" % (self.dir / "daemon.lock", e))
             st = client.ping(self.dir, timeout=0.5)
+            if st is not None and self.takeover and asked < TAKEOVER_TRIES:
+                asked += 1
+                note = Log(self.dir / "daemon.log") if self._log_to_file else self.log
+                note("asked the running server (pid %s) to stop: launchd runs this one (pid %d)", st.get("pid"),
+                     os.getpid())
+                if note is not self.log:
+                    note.close()
+                try:
+                    client.call("POST", "/shutdown", {}, state_dir=self.dir)
+                except Exception:
+                    pass
+                deadline = max(deadline, time.monotonic() + self.lock_wait)
+                time.sleep(0.2)
+                continue
             if st is not None:
                 os.close(fd)
                 raise AlreadyRunning(st.get("pid"))
