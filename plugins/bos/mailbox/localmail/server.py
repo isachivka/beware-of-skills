@@ -700,8 +700,16 @@ class Server(object):
         return self._session_list()
 
     def _m_end(self, b, q):
+        """End a session's registration, but only the load that holds it: the end of an older load (a slow
+        exit, a second `claude --resume` of the same id) is a no-op."""
         sid = _str(b, "session_id")
-        _registry_call(self.registry.end, sid)
+        load = _str(b, "load_id")
+        with self._lock:
+            s = self.registry.get(sid)
+            if s is not None and not s.ended and s.load_id is not None and s.load_id != load:
+                self.log("end of %s by load %s ignored: load %s holds it", sid, load, s.load_id)
+                return {}
+            _registry_call(self.registry.end, sid)
         self._ended(sid)
         return {}
 

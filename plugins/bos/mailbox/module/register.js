@@ -686,7 +686,7 @@ function createMailbox($) {
     stopStream()
     if (old && !superseded) {
       try {
-        await post('/m/end', { session_id: old })
+        await post('/m/end', { session_id: old, load_id: loadId })
       } catch {
         // the server prunes it as offline
       }

@@ -183,7 +183,7 @@ class ProtocolTest(InProcess):
         self.assertEqual([s["name"] for s in r["sessions"]], ["boss"])
         self.assertTrue(r["sessions"][0]["live"])
         self.assertEqual(client.call("POST", "/name", {"ref": "boss", "name": "chief"}, state_dir=self.dir)["name"], "chief")
-        self.assertEqual(self.m("/m/end", {"session_id": A}), (200, {}))
+        self.assertEqual(self.m("/m/end", {"session_id": A, "load_id": "L1"}), (200, {}))
         self.assertEqual(client.call("GET", "/sessions", state_dir=self.dir)["sessions"], [])
 
     def test_status(self):
@@ -253,11 +253,25 @@ class DeliveryTest(InProcess):
         next(s)
         reader = StreamReader(s)
         r = client.call("POST", "/send", {"to": "beta", "text": "hello"}, state_dir=self.dir)
-        self.m("/m/end", {"session_id": B})
+        self.m("/m/end", {"session_id": B, "load_id": "L1"})
         m = self.srv.store.get(r["message_id"])
         self.assertEqual((m.state, m.reason), ("removed", server.ENDED))
         self.assertTrue(wait_for(lambda: reader.items and reader.items[-1]["type"] == "closed", 3))
         self.assertEqual(self.srv.streams_open(B), 0)
+
+    def test_end_needs_the_current_load(self):
+        s = self.open_stream(B)
+        next(s)
+        st, r = self.m("/m/end", {"session_id": B})
+        self.assertEqual(st, 400)
+        self.assertIn("load_id", r["error"])
+        self.register(B, "/w/beta", load="L2")  # a newer load holds the id
+        st, r = self.m("/m/end", {"session_id": B, "load_id": "L1"})  # the old one exits late
+        self.assertEqual((st, r), (200, {}))
+        self.assertFalse(self.srv.registry.get(B).ended)
+        st, r = self.m("/m/end", {"session_id": B, "load_id": "L2"})
+        self.assertEqual((st, r), (200, {}))
+        self.assertTrue(self.srv.registry.get(B).ended)
 
     def test_failed_stream_write_requeues_front(self):
         s = self.open_stream(B)

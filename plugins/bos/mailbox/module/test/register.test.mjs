@@ -379,7 +379,8 @@ test('session.end clear: ends the old id and registers the new one at the next h
   host.sessionId = 'S2'
   await host.emit('session.end', { reason: 'clear', sessionId: 'S1' }, (e) => ({ sessionId: e.sessionId }))
   await settle()
-  assert.deepEqual(host.server.of('/m/end')[0].body, { session_id: 'S1' })
+  const regLoad = host.server.of('/m/register')[0].body.load_id
+  assert.deepEqual(host.server.of('/m/end')[0].body, { session_id: 'S1', load_id: regLoad })
   assert.equal(host.children[0].killed, true)
   await host.advance(5000)
   const regs = host.server.of('/m/register')

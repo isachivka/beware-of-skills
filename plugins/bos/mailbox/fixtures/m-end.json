@@ -3,12 +3,32 @@
   "listener": "tcp",
   "examples": [
     {
-      "title": "end",
+      "title": "an older load's end is ignored",
       "request": {
-        "session_id": "bbbbbbbb-0000-4000-8000-000000000002"
+        "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "load_id": "load-b0"
       },
       "status": 200,
       "response": {}
+    },
+    {
+      "title": "end",
+      "request": {
+        "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "load_id": "load-b1"
+      },
+      "status": 200,
+      "response": {}
+    },
+    {
+      "title": "without load_id",
+      "request": {
+        "session_id": "bbbbbbbb-0000-4000-8000-000000000002"
+      },
+      "status": 400,
+      "response": {
+        "error": "load_id must be a non-empty string"
+      }
     }
   ]
 }
