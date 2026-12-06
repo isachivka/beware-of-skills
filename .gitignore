@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+plugins/*/tsconfig.json
+plugins/*/.claude-plugin/types/
+.superpowers/

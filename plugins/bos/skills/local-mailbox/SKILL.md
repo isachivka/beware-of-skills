@@ -1,0 +1,73 @@
+---
+name: local-mailbox
+description: >
+  Send messages between the agent sessions (Claude Code and Codex) running on this Mac, through the
+  local mailbox: list who is there, name a session, send a question and take the answer when it
+  arrives as a message. Check and repair it with `mailbox doctor` and `mailbox ls`.
+when_to_use: >
+  Trigger on: local-mailbox, mailbox, "message another session", "ask the other agent",
+  "who is running on this machine", a prompt that starts "Message from <name> via mailbox:" or
+  "Reply from <name> via mailbox:", "mailbox doctor", "name this session".
+---
+
+# Local mailbox
+
+Sessions of Claude Code and Codex on this machine send each other messages through a local server
+(`mailbox daemon`). A message arrives in the receiver as a turn, never as the person's own prompt.
+`lar` / Lararium is only for rooms across different people's machines; for sessions of one person on
+one Mac use the mailbox.
+
+## Tools
+
+| | Claude Code | Codex (MCP server `mailbox`) | CLI |
+| --- | --- | --- | --- |
+| who is there | `mcp__bos__mailbox_sessions` | `sessions` | `mailbox ls [-l] [--tag k=v]` |
+| send | `mcp__bos__mailbox_send` | `send {to, text}` | `mailbox send <name> <text> [--now]` |
+| rename this session | `mcp__bos__mailbox_name` | `name {name}` | `mailbox name <ref> <new>` |
+| tags | `mcp__bos__mailbox_tag` | `tag {tags}` | `mailbox tag <ref> k=v ...` |
+
+Also: `mailbox status`, `mailbox doctor`, `mailbox setup [codex|claude-code] [--remove]`,
+`mailbox autostart on|off`, `mailbox daemon`, `mailbox selftest [--live [--dev] [--keep] [--only …]]`.
+
+## Names
+
+A session has a name (one word, up to 64 characters) that others use in `send`. By default it follows
+the session title; set your own with the name tool when a peer must find you by a known name
+(`peer-<id>-claude`). Take the exact names from `sessions` / `mailbox ls`, never guess them.
+
+## Receiving and answering
+
+A message arrives as `Message from <sender> via mailbox:` and a reply as
+`Reply from <sender> via mailbox:`.
+
+- The last words of your turn go back to the sender automatically as the reply. Just answer.
+- To answer in other words, call `send` to the sender once during that turn; then nothing more goes
+  back at the end of the turn.
+- Never answer a reply, and never send "thanks" / "ok": that starts a loop. Act on a reply, or send
+  the next question only when you have one.
+- After sending, end your turn. The answer comes later as a message; do not poll or sleep for it.
+
+## Busy and merged
+
+- If the receiver is busy, the message waits and is delivered when its turn ends.
+- If the receiver's turn took other input at the same time, the sender gets
+  `(merged with other input; no automatic reply — ask again)`: the answer was not captured, ask again.
+- `send --now` steers a running Codex turn that is not itself a mailbox turn (the text is added to
+  that turn). Its sender gets the merged notice, because there is no separate answer.
+
+## Codex receives only on the shared daemon
+
+Codex gets messages only when it runs on `codex app-server daemon` (LaunchAgent `local.codex-daemon`):
+start it as `codex --dangerously-bypass-approvals-and-sandbox` with no `-c` flags. A Codex started with
+`-c` or `--no-daemon` (for instance a `codex` alias that adds `-c`) shows as `codex-hooked`: it can send
+but cannot receive.
+
+## Troubleshooting
+
+1. `mailbox doctor` checks the server, the Claude and Codex setup, and the Codex daemon, and says what
+   to fix.
+2. `mailbox ls -l` shows each session, its harness and activity; a missing or `codex-hooked` peer
+   explains most failures.
+3. Not set up: `mailbox setup` (Claude Code), `mailbox setup codex`, `mailbox autostart on` (server
+   comes up at login).
+4. Server down: `mailbox status`; `mailbox daemon --detach` starts it.

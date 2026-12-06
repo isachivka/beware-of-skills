@@ -13,7 +13,7 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "beware-of-skills",
-    "shortDescription": "agterm session management, a Codex peer over Lararium, an agent PM, memory review, and Russian diff review.",
+    "shortDescription": "agterm session management, a local mailbox between agent sessions, a Codex peer, an agent PM, memory review, and Russian diff review.",
     "longDescription": "Skills for driving the agterm terminal (archive, back up and fork sessions), delegating work to a fleet of agents, auditing an agent memory directory, and reviewing a diff in revdiff with the prose translated into Russian.",
     "developerName": "Igor Sachivka",
     "category": "Productivity",

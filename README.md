@@ -10,7 +10,8 @@ and Codex CLI.
 | Skill                             | One line                                                                                     |
 | --------------------------------- | -------------------------------------------------------------------------------------------- |
 | [agent-pm](#agent-pm)             | Claude as a manager that only delegates: a fleet of worker sessions, briefs, gates, recovery  |
-| [codex-peer](#codex-peer)         | Ask the Codex in the other pane of an agterm split, through the Lararium mailbox              |
+| [local-mailbox](#local-mailbox)   | Messages between Claude Code and Codex sessions on this Mac, with names, replies and `mailbox doctor` |
+| [codex-peer](#codex-peer)         | Ask the Codex in the other pane of an agterm split, through the local mailbox                 |
 | [agterm-backup](#agterm-backup)   | Reboot the Mac, get every running Claude/Codex session back resumed in its pane              |
 | [agterm-fork](#agterm-fork)       | Fork a live session into a sibling with the whole conversation                               |
 | [agterm-split-prs](#agterm-split-prs) | Hand each PR a session holds to a sibling session of its own, worktree and brief included   |
@@ -59,6 +60,19 @@ codex plugin add bos@beware-of-skills
 Codex copies the plugin into its own cache on install, so after editing or adding a skill in the
 clone, re-run `codex plugin add bos@beware-of-skills` and start a new thread to pick it up.
 
+## Mailbox
+
+The `bos` plugin ships the `mailbox` command (on `PATH` in Claude Code sessions). Install:
+
+```
+mailbox setup            # Claude Code: hooks and MCP tools
+mailbox setup codex      # Codex: hooks and the MCP server `mailbox`
+mailbox autostart on     # start the server at login
+mailbox doctor           # check everything
+```
+
+Tests: `scripts/test-mailbox` (unit), `mailbox selftest --live` (real Claude Code and Codex, inside agterm).
+
 ## Skills — `bos`
 
 ### agent-pm
@@ -76,25 +90,35 @@ Born from a real production day: a frontend redesign shipped through 3 feedback 
 > *You:* You are the manager for document-restoration. You do nothing by hand — you only brief the agents through agterm and check their work.
 > *Claude:* *(maps the sessions, asks who is who, and starts running the show)*
 
+### local-mailbox
+
+Sessions of Claude Code and Codex on one Mac message each other through a local server. Tools:
+`mcp__bos__mailbox_sessions` / `_send` / `_name` / `_tag` in Claude, `sessions` / `send` / `name` /
+`tag` of the MCP server `mailbox` in Codex, and the `mailbox` CLI. The skill covers names, the reply
+rule (the last words of a turn go back by themselves; never answer a reply), the busy and merged
+notices, and troubleshooting with `mailbox doctor` / `mailbox ls`. `lar` is for rooms across
+different people only.
+
+**Triggers:** `/bos:local-mailbox`, "message another session", "who is running on this machine".
+
 ### codex-peer
 
-Lets Claude talk to a Codex agent in the right pane of the same agterm split through
-Lararium session messages: it starts Codex there
-if needed, names both sessions `peer-<8 chars of AGTERM_SESSION_ID>-claude` / `-codex`, sends a
-question or a review request, and takes the answer when it arrives as a message. Claude stays the
-only writer.
+Lets Claude talk to a Codex agent in the right pane of the same agterm split through the local
+mailbox: it starts Codex there if needed, names both sessions `peer-<8 chars of AGTERM_SESSION_ID>-claude`
+/ `-codex`, sends a question or a review request, and takes the answer when it arrives as a message.
+Claude stays the only writer.
 
-**Requires:** agterm, `lar` with Lararium set up in Codex (`lar machine setup codex`), and the Codex
-app-server daemon running (`lar doctor` shows `✓ Codex daemon`). A Codex started with `-c`
-overrides or `--no-daemon` runs its own server and cannot receive messages.
+**Requires:** agterm and the mailbox set up (`mailbox setup`, `mailbox setup codex`; `mailbox doctor`
+shows the Codex daemon). A Codex started with `-c` overrides or `--no-daemon` runs its own server and
+cannot receive messages.
 
 **Triggers:** `/bos:codex-peer`, "agree it with Codex", "ask the codex in the other pane".
 
-**Why a skill on top of `lar`:** Lararium only carries the messages. The skill holds the procedure
-every caller would otherwise repeat: start Codex on the daemon (no `-c`), the naming scheme, the
-first prompt that registers Codex and tells it its name, what to do when Codex is missing or
-unreachable, and the reply rule — Codex answers with its turn's last message, never with `send`,
-and Claude sends no "ok"/"thanks" — without which the two answer each other forever.
+**Why a skill on top of the mailbox:** the mailbox only carries the messages. The skill holds the
+procedure every caller would otherwise repeat: start Codex on the daemon (no `-c`), the naming scheme,
+the first prompt that tells Codex its name, what to do when Codex is missing or unreachable, and the
+reply rule — Codex answers with its turn's last message, never with `send`, and Claude sends no
+"ok"/"thanks" — without which the two answer each other forever.
 
 **Used by:** `reels-plan` (reels), the flows `obs-investigate` / `bff-investigate` steps, and the
 `pdfworker-contribute` skill. Replaces the removed `peer-chat`.
