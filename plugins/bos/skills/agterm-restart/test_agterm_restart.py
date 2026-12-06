@@ -65,3 +65,33 @@ def test_ready_prompt_with_nbsp():
     screen = "────\n❯\xa0\n────\n  ⏵⏵ bypass permissions on"
     assert mod.READY_RE.search(screen)
     assert not mod.READY_RE.search("Resume full session as-is\nEnter to confirm")
+
+
+RULE = "─" * 45
+FOOTER = "  ➜ life (main) Opus 5.5\n  ⏵⏵ bypass permissions on"
+
+
+def test_composer_empty():
+    assert mod.composer("answer\n%s\n❯\xa0\n%s\n%s" % (RULE, RULE, FOOTER)) == ""
+
+
+def test_composer_suggestion_counts_as_empty():
+    assert mod.composer('%s\n❯\xa0Try "fix lint errors"\n%s' % (RULE, RULE)) == ""
+
+
+def test_composer_draft():
+    assert mod.composer("%s\n❯\xa0half a thought\n  second line\n%s\n%s"
+                        % (RULE, RULE, FOOTER)) == "half a thought\n  second line"
+
+
+def test_composer_absent_at_shell_or_in_a_menu():
+    assert mod.composer("➜  ~ ") is None
+    assert mod.composer("%s\n Resume full session as-is\n%s" % (RULE, RULE)) is None
+
+
+def test_refusal_lines():
+    text = ("old stuff\n  ⎿  Can't restart while work is running in the background. Wait.\n"
+            "  ⎿  Session resumed")
+    assert mod.REFUSED_RE.findall(text) == [
+        "  ⎿  Can't restart while work is running in the background. Wait."]
+    assert mod.RESTARTED_RE.search(text)

@@ -14,7 +14,7 @@ and Codex CLI.
 | [agterm-backup](#agterm-backup)   | Reboot the Mac, get every running Claude/Codex session back resumed in its pane              |
 | [agterm-fork](#agterm-fork)       | Fork a live session into a sibling with the whole conversation                               |
 | [agterm-split-prs](#agterm-split-prs) | Hand each PR a session holds to a sibling session of its own, worktree and brief included   |
-| [agterm-restart](#agterm-restart) | Restart every running Claude in place, each resumed with its own flags                       |
+| [agterm-restart](#agterm-restart) | Restart every running Claude in place via its own `/restart`, resumed with its flags         |
 | [agterm-archive](#agterm-archive) | Park a whole workspace on disk, restore it later with every agent resumed                   |
 | [memory-review](#memory-review)   | Turn an agent's memory pile into one annotatable document, apply your verdicts safely       |
 | [revdiff-ru](#revdiff-ru)         | Code review with everything but the code translated to Russian, line numbers intact         |
@@ -216,20 +216,22 @@ Needs [agterm](https://github.com/umputun/agterm) and `gh`.
 
 ### agterm-restart
 
-Restarts every Claude Code running in agterm without losing a conversation: Ctrl+C in each
-pane, read the `claude --resume <id>` line claude prints on exit, type the resume back into the
-same pane with the original launch flags. For when running sessions must pick up something
-they only read at startup — a new binary, `settings.json` env, MCP servers.
+Restarts every Claude Code running in agterm without losing a conversation, from inside each
+session: it types `/restart` at each idle claude's prompt. Claude's built-in `/restart` saves
+the session and relaunches itself, resumed, with the same launch flags. For when running
+sessions must pick up something they only read at startup — a new binary, `settings.json` env,
+MCP servers.
 
 ```bash
 agterm-restart --dry-run   # what would restart
-agterm-restart             # restart (skips mid-turn panes; --busy to include them)
+agterm-restart             # /restart in each (skips mid-turn panes; --busy to include them)
+agterm-restart --hard      # old way: Ctrl+C, then `claude --resume <id> <flags>`
 agterm-restart install     # add "Restart claude sessions" to the palette (cmd+ctrl+a>c)
 ```
 
-The palette entry runs in an overlay on the current session and stays open with the report.
-A launch prompt in the old argv is not replayed, and the "resume full session or summary"
-question is answered "full session".
+A pane with unsent text in its input box is left alone. Refusals claude prints (background
+work running, an old claude without `/restart`) are reported; `--hard` restarts those. The
+palette entry runs in an overlay on the current session and stays open with the report.
 
 **Triggers:** `/bos:agterm-restart`, "restart all claude sessions".
 
