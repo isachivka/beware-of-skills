@@ -10,6 +10,7 @@ and Codex CLI.
 | Skill                             | One line                                                                                     |
 | --------------------------------- | -------------------------------------------------------------------------------------------- |
 | [agent-pm](#agent-pm)             | Claude as a manager that only delegates: a fleet of worker sessions, briefs, gates, recovery  |
+| [codex-peer](#codex-peer)         | Ask the Codex in the other pane of an agterm split, through the Lararium mailbox              |
 | [agterm-backup](#agterm-backup)   | Reboot the Mac, get every running Claude/Codex session back resumed in its pane              |
 | [agterm-fork](#agterm-fork)       | Fork a live session into a sibling with the whole conversation                               |
 | [agterm-split-prs](#agterm-split-prs) | Hand each PR a session holds to a sibling session of its own, worktree and brief included   |
@@ -74,6 +75,20 @@ Born from a real production day: a frontend redesign shipped through 3 feedback 
 
 > *You:* You are the manager for document-restoration. You do nothing by hand — you only brief the agents through agterm and check their work.
 > *Claude:* *(maps the sessions, asks who is who, and starts running the show)*
+
+### codex-peer
+
+Lets Claude talk to a Codex agent in the right pane of the same agterm split through
+Lararium session messages: it starts Codex there
+if needed, names both sessions `peer-<8 chars of AGTERM_SESSION_ID>-claude` / `-codex`, sends a
+question or a review request, and takes the answer when it arrives as a message. Claude stays the
+only writer.
+
+**Requires:** agterm, `lar` with Lararium set up in Codex (`lar machine setup codex`), and the Codex
+app-server daemon running (`lar doctor` shows `✓ Codex daemon`). A Codex started with `-c`
+overrides or `--no-daemon` runs its own server and cannot receive messages.
+
+**Triggers:** `/bos:codex-peer`, "agree it with Codex", "ask the codex in the other pane".
 
 ### agterm-backup
 
