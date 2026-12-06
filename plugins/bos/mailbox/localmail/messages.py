@@ -87,6 +87,8 @@ class MessageStore:
         self._cond = threading.Condition()
         self._queues: Dict[str, List[Message]] = {}
         self._owed: Dict[Tuple[str, str], int] = {}
+        # Codex deliveries awaiting take or reply, per thread: survive a restart (see codex.py)
+        self._deliveries: Dict[str, Dict[str, dict]] = {}
         self._done: "OrderedDict[str, Message]" = OrderedDict()
 
     # ---- persistence -------------------------------------------------
@@ -98,17 +100,20 @@ class MessageStore:
         owed = {k[1]: n for k, n in self._owed.items() if k[0] == sid and n > 0}
         queue = self._queues.get(sid, [])
         data = {"queue": [m.to_json() for m in queue], "owed": owed}
+        tracked = self._deliveries.get(sid)
+        if tracked:
+            data["deliveries"] = list(tracked.values())
         paths.atomic_write(self._path(sid), json.dumps(data, sort_keys=True).encode("utf-8"), fsync=True)
 
     def persist_all(self) -> None:
         """Write every session's queue (before the server stops or re-execs)."""
         with self._cond:
-            for sid in set(self._queues) | {k[0] for k in self._owed}:
+            for sid in set(self._queues) | {k[0] for k in self._owed} | set(self._deliveries):
                 self._persist(sid)
 
     def load(self) -> None:
         with self._cond:
-            self._queues, self._owed = {}, {}
+            self._queues, self._owed, self._deliveries = {}, {}, {}
             if not self._dir.is_dir():
                 return
             for p in sorted(self._dir.glob("*.json")):
@@ -119,10 +124,16 @@ class MessageStore:
                 try:
                     queue = [Message.from_json(x) for x in d.get("queue", [])]
                     owed = {(sid, str(k)): int(n) for k, n in d.get("owed", {}).items() if int(n) > 0}
+                    tracked = {}
+                    for rec in d.get("deliveries", []):
+                        Message.from_json(rec["message"])  # must parse
+                        tracked[str(rec["message"]["id"])] = rec
                 except (KeyError, TypeError, ValueError, AttributeError):
                     continue
                 if queue:
                     self._queues[sid] = queue
+                if tracked:
+                    self._deliveries[sid] = tracked
                 self._owed.update(owed)
             self._cond.notify_all()
 
@@ -264,6 +275,7 @@ class MessageStore:
     def drop_for(self, session_id: str, reason: str) -> None:
         with self._cond:
             dropped = self._queues.pop(session_id, [])
+            self._deliveries.pop(session_id, None)
             for m in dropped:
                 self._finish(m, "removed", reason)
             for k in [k for k in self._owed if k[0] == session_id]:
@@ -276,6 +288,34 @@ class MessageStore:
         for m in dropped:
             self.notify_undelivered(m, reason)
 
+    # ---- Codex deliveries in flight ----------------------------------
+
+    def track_delivery(self, session_id: str, m: Message, client_id: str, state: str,
+                       turn_id: Optional[str] = None) -> None:
+        """Persist (before it is sent, for intent-sent) a delivery to a Codex thread awaiting take or reply."""
+        if state not in ("intent-sent", "taken"):
+            raise ValueError("state must be intent-sent or taken")
+        rec = {"message": m.to_json(), "client_id": client_id, "state": state, "turn_id": turn_id}
+        with self._cond:
+            self._deliveries.setdefault(session_id, {})[m.id] = rec
+            self._persist(session_id)
+
+    def untrack_delivery(self, session_id: str, message_id: str) -> None:
+        with self._cond:
+            tracked = self._deliveries.get(session_id)
+            if not tracked or tracked.pop(message_id, None) is None:
+                return
+            if not tracked:
+                del self._deliveries[session_id]
+            self._persist(session_id)
+
+    def tracked_deliveries(self, session_id: Optional[str] = None):
+        """The persisted delivery records of a thread (list), or of every thread (dict sid -> list)."""
+        with self._cond:
+            if session_id is not None:
+                return [dict(r) for r in self._deliveries.get(session_id, {}).values()]
+            return {sid: [dict(r) for r in t.values()] for sid, t in self._deliveries.items()}
+
     # ---- notices -----------------------------------------------------
 
     def notify_undelivered(self, m: Message, reason: str) -> Optional[Message]:
@@ -287,27 +327,47 @@ class MessageStore:
             return None
         if m.kind != "message" or m.sender.id is None:
             return None
-        target = self._reg.get(m.to_id)
-        shown = target.name if target is not None else m.to_id
+        shown = self._reg.name_of(m.to_id) or m.to_id
         sender = self._reg.get(m.sender.id)
-        if sender is None or sender.ended or sender.harness == "codex-hooked":
+        # unknown to the registry: not registered again yet after a server restart; it reads its queue when it does
+        if sender is not None and (sender.ended or sender.harness == "codex-hooked"):
             self._log("message %s to %s not delivered (%s); its sender %s cannot be told", m.id, shown, reason, m.sender.name)
             return None
+        sender_id = m.sender.id
         text = frames.UNDELIVERED.format(name=shown, reason=reason)
         n = Message(
             uuid.uuid4().hex[:12],
             Party(None, frames.NOTICE_SENDER, frames.NOTICE_SENDER),
-            sender.id,
+            sender_id,
             "reply",
             text,
             notice=True,
         )
         with self._cond:
-            self._queues.setdefault(sender.id, []).append(n)
-            self._persist(sender.id)
+            self._queues.setdefault(sender_id, []).append(n)
+            self._persist(sender_id)
             self._cond.notify_all()
-        self._log("message %s to %s not delivered (%s); notice %s to %s", m.id, shown, reason, n.id, sender.name)
+        self._log("message %s to %s not delivered (%s); notice %s to %s", m.id, shown, reason, n.id, m.sender.name)
         return n
+
+    def queue_reply(self, sender: Party, to_id: str, text: str) -> Message:
+        """A Codex turn's answer to the session that sent the message, by id: the reply rule holds, but the
+        target need not be live or registered again yet (after a restart it reads its queue when it is)."""
+        target = self._reg.get(to_id)
+        if target is not None and (target.ended or target.harness == "codex-hooked"):
+            raise SendError("%s can no longer receive" % target.name)
+        if not text or not text.strip():
+            raise SendError("empty message text")
+        with self._cond:
+            if sender.id is None or self._owed.get((sender.id, to_id), 0) <= 0:
+                raise SendError("%s has not sent you a message awaiting a reply" % (target.name if target else to_id))
+            self._owed[(sender.id, to_id)] -= 1
+            self._persist(sender.id)
+            m = Message(uuid.uuid4().hex[:12], sender, to_id, "reply", text)
+            self._queues.setdefault(to_id, []).append(m)
+            self._persist(to_id)
+            self._cond.notify_all()
+        return m
 
     def get(self, message_id: str) -> Optional[Message]:
         """A message by id, queued or finished (recent history only)."""

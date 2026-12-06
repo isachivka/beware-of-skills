@@ -210,6 +210,15 @@ class Registry:
         with self._lock:
             return self._sessions.get(id)
 
+    def name_of(self, id: str) -> Optional[str]:
+        """The name of a session, or the name saved for its id (not registered again since a restart)."""
+        with self._lock:
+            s = self._sessions.get(id)
+            if s is not None:
+                return s.name
+            saved = self._saved.get(id)
+            return saved.get("name") if isinstance(saved, dict) else None
+
     def touch(self, id: str) -> None:
         with self._lock:
             s = self._get(id)

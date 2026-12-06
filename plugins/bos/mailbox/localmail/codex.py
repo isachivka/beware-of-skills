@@ -162,6 +162,9 @@ class _Delivery(object):
         self.done = False
         self.answered = False
         self.detached = False  # its turn outlived turn_timeout: the worker moved on, the notification path replies
+        self.uncertain = False  # turn/start or turn/steer may have reached codex: a resume with turns decides
+        self.lost = False  # uncertain, and the thread's history shows codex never got it: deliver again
+        self.recovered = False  # rebuilt from the store's record after a restart
 
 
 class _Thread(object):
@@ -224,6 +227,7 @@ class CodexAdapter(object):
         self._stopped = threading.Event()
         self._workers: List[threading.Thread] = []
         self._late: List[tuple] = []  # (thread, delivery) of detached deliveries whose turn ended: reply outside the lock
+        self._swept = False  # records of threads no longer loaded handled (first poll after start)
 
     # ---- public --------------------------------------------------------
 
@@ -352,6 +356,7 @@ class CodexAdapter(object):
     def _poll(self, conn: _Conn) -> None:
         started = self.clock()
         listed = set(self._list(conn))
+        self._sweep(listed)
         now = self.clock()
         ends, due, unsub, touch = [], [], [], []
         with self._cond:
@@ -425,13 +430,23 @@ class CodexAdapter(object):
             self._set_status(ts, th.get("status"))
             for turn in th.get("turns") or []:
                 tid = turn.get("id")
-                if turn.get("status") == "inProgress":
+                items = turn.get("items") or []
+                running = turn.get("status") == "inProgress"
+                if running:
                     ts.turn_id = tid
+                cids = set(
+                    it.get("clientId") for it in items if isinstance(it, dict) and it.get("type") == "userMessage"
+                )
+                ours = [d for d in ts.deliveries.values() if not d.done and (d.turn_id == tid or d.cid in cids)]
+                if not ours:
                     continue
-                waiting = [d for d in ts.deliveries.values() if d.turn_id == tid and not d.done]
-                if waiting:  # it ended while we were not connected
-                    self._ingest_items(ts, tid, turn.get("items") or [])
+                self._ingest_items(ts, tid, items)  # our client id in it: taken (also after a restart)
+                if not running:  # it ended while we were not connected
                     late.append(tid)
+            if with_turns:
+                for d in ts.deliveries.values():
+                    if d.uncertain and not d.taken:
+                        d.lost = True  # the history has no item with our client id: codex never got it
             for tid in late:
                 self._turn_done(ts, tid)
             self._cond.notify_all()
@@ -439,8 +454,11 @@ class CodexAdapter(object):
         return r
 
     def _follow(self, conn: _Conn, ts: _Thread) -> None:
+        recovered = self._recover(ts) if not ts.followed else []
         with self._cond:
-            with_turns = any(not d.done and (d.taken or d.turn_id) for d in ts.deliveries.values())
+            with_turns = any(
+                not d.done and (d.taken or d.turn_id or d.uncertain) for d in ts.deliveries.values()
+            )
         try:
             r = self._resume(conn, ts, with_turns)
         except RpcError as e:
@@ -450,6 +468,7 @@ class CodexAdapter(object):
             if ts.attempts == 1:
                 self.log("codex: cannot follow %s yet: %s", ts.id, e.message)
             return
+        self._settle_recovered(ts, recovered)
         th = r.get("thread") or {}
         cwd = r.get("cwd") or th.get("cwd") or ""
         name = th.get("name")
@@ -484,6 +503,69 @@ class CodexAdapter(object):
                 self._workers = [x for x in self._workers if x.is_alive()] + [w]
                 w.start()  # under the lock: stop() never joins a thread not yet started
 
+    def _recover(self, ts: _Thread) -> List[_Delivery]:
+        """Deliveries a previous server left in flight on this thread (persisted records), as detached
+        deliveries: the resume with turns that follows decides whether codex got them."""
+        out = []
+        recs = self.store.tracked_deliveries(ts.id)
+        with self._cond:
+            for rec in recs:
+                try:
+                    m = Message.from_json(rec["message"])
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+                d = _Delivery(m)
+                if d.cid in ts.deliveries:
+                    continue
+                d.turn_id = rec.get("turn_id")
+                d.taken = rec.get("state") == "taken"
+                d.uncertain = not d.taken
+                d.detached = d.recovered = True
+                ts.deliveries[d.cid] = d
+                out.append(d)
+        for d in out:
+            self.log("codex: recovering delivery of %s to %s (%s)", d.msg.id, ts.id, "taken" if d.taken else "intent-sent")
+        return out
+
+    def _settle_recovered(self, ts: _Thread, recovered: List[_Delivery]) -> None:
+        """After the resume with turns: a recovered intent-sent delivery codex got is taken (its turn watched);
+        one codex never got goes back to the front of the queue."""
+        for d in recovered:
+            with self._cond:
+                lost, taken, uncertain = d.lost, d.taken, d.uncertain
+                kept = ts.deliveries.get(d.cid) is d
+                if lost and kept:
+                    del ts.deliveries[d.cid]
+            if lost:
+                self.store.requeue_front(d.msg)
+                self.store.untrack_delivery(ts.id, d.msg.id)
+                self.log("codex: message %s never reached %s; queued again", d.msg.id, ts.id)
+            elif taken and uncertain:
+                d.uncertain = False
+                self.store.report(ts.id, d.msg.id, "taken")
+                if kept:
+                    self.store.track_delivery(ts.id, d.msg, d.cid, "taken", d.turn_id)
+                self.log("codex: message %s was taken by %s before the restart", d.msg.id, ts.id)
+
+    def _sweep(self, listed: set) -> None:
+        """Once after start: records of threads codex no longer has loaded are settled with a notice."""
+        if self._swept:
+            return
+        self._swept = True
+        for sid, recs in self.store.tracked_deliveries().items():
+            if sid in listed:
+                continue
+            for rec in recs:
+                try:
+                    m = Message.from_json(rec["message"])
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+                self.store.untrack_delivery(sid, m.id)
+                if rec.get("state") == "taken":
+                    self.store.notify_undelivered(m, TURN_UNFINISHED)
+                else:
+                    self.store.report(sid, m.id, "refused", ENDED)
+
     def _end(self, tid: str, why: str) -> None:
         with self._cond:
             ts = self._threads.pop(tid, None)
@@ -498,7 +580,8 @@ class CodexAdapter(object):
             self._cond.notify_all()
         for d in orphans:
             self.log("codex: turn for message %s on %s never completed: %s", d.msg.id, tid, why)
-            self.store.notify_undelivered(d.msg, TURN_UNFINISHED)
+            if d.taken:
+                self.store.notify_undelivered(d.msg, TURN_UNFINISHED)
         if followed:
             try:
                 self.reg.end(tid)
@@ -707,6 +790,7 @@ class CodexAdapter(object):
                     if ts.leaving or not ts.subscribed or ts.busy:
                         continue
                     ts.deliveries[d.cid] = d
+                self.store.track_delivery(ts.id, m, d.cid, "intent-sent")  # before codex can see it
                 started = True
                 r = conn.call("turn/start", {"threadId": ts.id, "input": self._input(m), "clientUserMessageId": d.cid})
                 with self._cond:
@@ -716,6 +800,7 @@ class CodexAdapter(object):
             except RpcError as e:
                 with self._cond:
                     ts.deliveries.pop(d.cid, None)
+                self.store.untrack_delivery(ts.id, m.id)
                 errors += 1
                 if errors > self.retries:
                     self._refuse(ts, m, "codex did not take the message: %s" % e.message)
@@ -725,15 +810,21 @@ class CodexAdapter(object):
                     self.store.requeue_front(m)
                     return
             except Lost as e:
+                if started and e.sent:
+                    # it may have reached codex: the resume with turns after the reconnect (or after a restart,
+                    # from the persisted record) finds our client id in the thread's history, or not
+                    with self._cond:
+                        if not d.taken:
+                            d.uncertain = True
+                    break
                 with self._cond:
                     taken = d.taken
                     if not taken:
                         ts.deliveries.pop(d.cid, None)
                 if taken:
                     break
-                if started and e.sent:
-                    self._refuse(ts, m, "the connection to codex was lost before the delivery was confirmed")
-                    return
+                if started:
+                    self.store.untrack_delivery(ts.id, m.id)
                 # nothing of ours reached codex: wait for the reconnect and try again
         self._await(ts, d)
 
@@ -764,6 +855,7 @@ class CodexAdapter(object):
                 if not ts.busy or ts.leaving or turn_id is None:
                     return False
                 ts.deliveries[d.cid] = d
+            self.store.track_delivery(ts.id, d.msg, d.cid, "intent-sent")
             params = {
                 "threadId": ts.id,
                 "input": self._input(d.msg),
@@ -776,10 +868,12 @@ class CodexAdapter(object):
             with self._cond:
                 if d.taken:
                     return True
+                if isinstance(e, Lost) and e.sent and steered:
+                    d.uncertain = True  # the resume with turns after the reconnect decides; _await waits for it
+                    return True
                 ts.deliveries.pop(d.cid, None)
-            if isinstance(e, Lost) and e.sent and steered:
-                self._refuse(ts, d.msg, "the connection to codex was lost before the delivery was confirmed")
-                return True  # _await sees the refused state
+            if steered:
+                self.store.untrack_delivery(ts.id, d.msg.id)
             self.log("codex: cannot steer %s (%s); delivering normally", ts.id, getattr(e, "message", e))
             return False
         with self._cond:
@@ -794,17 +888,24 @@ class CodexAdapter(object):
         deadline = self.clock() + self.turn_timeout
         try:
             with self._cond:
-                while not d.taken and not d.done and not ts.gone and not self._stopped.is_set():
+                while not d.taken and not d.done and not d.lost and not ts.gone and not self._stopped.is_set():
                     left = deadline - self.clock()
                     if left <= 0:
                         break
                     self._cond.wait(min(left, 0.5))
-                taken = d.taken
+                taken, lost = d.taken, d.lost
             if not taken:
-                if not ts.gone:
+                if lost:
+                    self.store.requeue_front(m)
+                    self.log("codex: message %s never reached %s; queued again", m.id, ts.id)
+                elif self._stopped.is_set():
+                    pass  # kept: at-session and its record; the next server settles it from the thread's history
+                elif not ts.gone:
                     self._refuse(ts, m, "codex did not confirm the delivery")
                 return
+            d.uncertain = False
             self.store.report(ts.id, m.id, "taken")
+            self.store.track_delivery(ts.id, m, d.cid, "taken", d.turn_id)
             self.log("codex: message %s taken by %s", m.id, ts.id)
             with self._cond:
                 while not d.done and not ts.gone and not self._stopped.is_set():
@@ -838,6 +939,8 @@ class CodexAdapter(object):
         self._reply(ts, d.msg, text, answered)
 
     def _forget(self, ts: _Thread, d: _Delivery) -> None:
+        if not (self._stopped.is_set() and not d.done):  # stopping: the record stays for the next server
+            self.store.untrack_delivery(ts.id, d.msg.id)
         with self._cond:
             ts.deliveries.pop(d.cid, None)
             if d.turn_id is not None and not any(x.turn_id == d.turn_id for x in ts.deliveries.values()):
@@ -863,7 +966,7 @@ class CodexAdapter(object):
         s = self.reg.get(ts.id)
         me = Party(ts.id, s.name if s is not None else ts.id, HARNESS)
         try:
-            r, _ = self.store.send(me, m.sender.id, text, "reply")
+            r = self.store.queue_reply(me, m.sender.id, text)
             self.log("codex: reply %s from %s to %s", r.id, ts.id, m.sender.name)
         except SendError as e:
             self.log("codex: reply to %s from %s not sent: %s", m.sender.name, ts.id, e)

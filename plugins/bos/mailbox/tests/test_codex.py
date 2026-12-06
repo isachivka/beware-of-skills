@@ -1,4 +1,5 @@
 """Codex adapter against FakeCodex: following threads, delivery, replies, unsubscribe, reconnect, steer."""
+import json
 import os
 import threading
 import time
@@ -453,6 +454,166 @@ class Notices(Base):
         self.assertEqual(self.notice(), "Not delivered to bob: session ended before delivery")
 
 
+class Restart(Base):
+    """I3: deliveries awaiting take or reply survive a server restart (persisted next to the thread's queue)."""
+
+    def restart(self):
+        self.ad.stop()
+        self.reg = Registry(self.dir, git_branch=lambda cwd: None)
+        self.store = MessageStore(self.reg, self.dir)
+        self.store.load()
+        self.alice = self.reg.register(C1, "claude-code", "/w/alice")
+        self.start()
+
+    def record(self, tid):
+        data = json.loads((self.dir / "sessions" / (tid + ".json")).read_text())
+        return data.get("deliveries", []), data.get("queue", [])
+
+    def hide_items(self):
+        """Codex takes the message, but its item notifications never reach us (we crash first)."""
+        orig = self.fake.subscribed_notify
+        hidden = {"on": True}
+
+        def notify(tid, method, params):
+            if hidden["on"] and method.startswith("item/"):
+                return
+            return orig(tid, method, params)
+
+        self.fake.subscribed_notify = notify
+        return hidden
+
+    def user_items(self, tid, cid):
+        t = self.fake.thread(tid)
+        turns = list(t.turns) + ([t.turn] if t.turn else [])
+        return [i for turn in turns for i in turn["items"] if i.get("type") == "userMessage" and i.get("clientId") == cid]
+
+    def test_taken_turn_answers_after_restart(self):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.on_turn_start = None
+        m = self.send(tid, "review")
+        self.assertTrue(wait_for(lambda: self.store.get(m.id).state == "taken"))
+        running = self.fake.running_turn_id(tid)
+        self.restart()
+        [rec] = self.record(tid)[0]
+        self.assertEqual((rec["state"], rec["turn_id"], rec["message"]["id"]), ("taken", running, m.id))
+        self.followed(tid)
+        self.fake.agent_message(tid, "reviewed")
+        self.fake.complete_turn(tid)
+        r = self.reply()
+        self.assertEqual((r.kind, r.text, r.sender.id), ("reply", "reviewed", tid))
+        self.assertEqual(len(self.turn_starts()), 1)
+        self.assertTrue(wait_for(lambda: self.record(tid)[0] == []))
+
+    def test_turn_finished_while_down_answers_on_start(self):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.on_turn_start = None
+        m = self.send(tid, "review")
+        self.assertTrue(wait_for(lambda: self.store.get(m.id).state == "taken"))
+        self.ad.stop()
+        self.fake.agent_message(tid, "done while you restarted")
+        self.fake.complete_turn(tid)
+        self.restart()
+        self.assertEqual(self.reply().text, "done while you restarted")
+        self.assertEqual(len(self.turn_starts()), 1)
+
+    def test_intent_sent_and_taken_by_codex_is_not_delivered_twice(self):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.on_turn_start = None
+        hidden = self.hide_items()
+        m = self.send(tid, "once only")
+        self.fake.wait_call("turn/start")
+        time.sleep(0.2)
+        self.ad.stop()  # crashed between turn/start and the take
+        recs, queue = self.record(tid)
+        self.assertEqual([r["state"] for r in recs], ["intent-sent"])
+        self.assertEqual([q["id"] for q in queue], [m.id])
+        hidden["on"] = False
+        self.restart()
+        self.followed(tid)
+        self.assertTrue(wait_for(lambda: self.store.get(m.id) is not None and self.store.get(m.id).state == "taken"))
+        self.assertTrue(wait_for(lambda: [r["state"] for r in self.record(tid)[0]] == ["taken"]))
+        self.fake.agent_message(tid, "answered once")
+        self.fake.complete_turn(tid)
+        self.assertEqual(self.reply().text, "answered once")
+        self.assertEqual(len(self.turn_starts()), 1)
+        self.assertEqual(len(self.user_items(tid, "mailbox-message-" + m.id)), 1)
+
+    def block_turn_start(self):
+        """turn/start reaches the socket but codex never handles it (we crash while it is in flight)."""
+        release = threading.Event()
+        orig = self.fake._m_turn_start
+        from .fakecodex import _RpcError
+
+        def blocked(conn, params, after):
+            release.wait(10)
+            raise _RpcError(-32603, "never handled")
+
+        self.fake._m_turn_start = blocked
+        self.addCleanup(release.set)
+
+        def restore():
+            self.fake._m_turn_start = orig
+            release.set()
+
+        return restore
+
+    def test_intent_sent_never_seen_is_delivered_after_restart(self):
+        tid = self.follow(cwd="/w/bob")
+        restore = self.block_turn_start()
+        m = self.send(tid, "try again")
+        self.fake.wait_call("turn/start")
+        self.ad.stop()
+        self.assertEqual([r["state"] for r in self.record(tid)[0]], ["intent-sent"])
+        restore()
+        self.answer_with(("second time lucky", "final_answer"))
+        self.restart()
+        self.assertEqual(self.reply().text, "second time lucky")
+        self.assertEqual(len(self.turn_starts()), 2)
+        self.assertEqual(len(self.user_items(tid, "mailbox-message-" + m.id)), 1)
+        self.assertEqual(self.store.get(m.id).state, "taken")
+
+    def test_lost_connection_mid_turn_start_redelivers_when_codex_never_saw_it(self):
+        tid = self.follow(cwd="/w/bob")
+        restore = self.block_turn_start()
+        m = self.send(tid, "after reconnect")
+        self.fake.wait_call("turn/start")
+        self.answer_with(("made it", "final_answer"))
+        self.fake.drop_connections()
+        restore()
+        self.assertEqual(self.reply().text, "made it")
+        self.assertEqual(len(self.user_items(tid, "mailbox-message-" + m.id)), 1)
+
+    def test_lost_connection_mid_turn_start_counts_as_taken_when_codex_saw_it(self):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.on_turn_start = None
+        hidden = self.hide_items()
+        m = self.send(tid, "seen")
+        self.fake.wait_call("turn/start")
+        time.sleep(0.2)
+        orig_start = self.fake._m_turn_start
+        self.fake._m_turn_start = lambda *a: (_ for _ in ()).throw(AssertionError("delivered twice"))
+        self.fake.drop_connections()
+        hidden["on"] = False
+        # the answer of turn/start was lost with the connection: the resume with turns finds our item
+        self.assertTrue(wait_for(lambda: self.store.get(m.id).state == "taken"))
+        self.fake.agent_message(tid, "seen it")
+        self.fake.complete_turn(tid)
+        self.assertEqual(self.reply().text, "seen it")
+        self.fake._m_turn_start = orig_start
+
+    def test_records_of_a_thread_gone_while_down_notify_the_sender(self):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.on_turn_start = None
+        m = self.send(tid, "review")
+        self.assertTrue(wait_for(lambda: self.store.get(m.id).state == "taken"))
+        self.ad.stop()
+        self.fake.close_thread(tid)
+        self.restart()
+        n = self.store.next(C1, 5)
+        self.assertEqual(n.text, "Not delivered to bob: the Codex turn ended without completing")
+        self.assertTrue(wait_for(lambda: self.record(tid)[0] == []))
+
+
 class Unsubscribe(Base):
     timings = {"free_after": 0.3}
 
@@ -736,6 +897,28 @@ class ServerWiring(unittest.TestCase):
         self.assertTrue(wait_for(lambda: srv.registry.get(tid)))
         self.fake.close_thread(tid)
         self.assertTrue(wait_for(lambda: srv.registry.get(tid).ended))
+
+    def test_server_restart_keeps_the_codex_answer(self):
+        tid = self.fake.create_thread(cwd="/w/cdx")
+        srv = server.Server(self.dir, log=True, codex_socket=self.sock, codex_opts=FAST)
+        srv.start()
+        self.addCleanup(srv.stop)
+        self.assertTrue(wait_for(lambda: srv.registry.get(tid)))
+        srv.registry.register(C1, "claude-code", "/w/alice")
+        self.fake.on_turn_start = None
+        m, _ = srv.store.send(Party(C1, "alice", "claude-code"), tid, "long review", "message")
+        self.assertTrue(wait_for(lambda: srv.store.get(m.id).state == "taken"))
+        srv.stop()  # as for a re-exec: the turn keeps running in codex
+        srv2 = server.Server(self.dir, log=True, codex_socket=self.sock, codex_opts=FAST)
+        srv2.start()
+        self.addCleanup(srv2.stop)
+        self.assertTrue(wait_for(lambda: srv2.registry.get(tid)))
+        self.fake.agent_message(tid, "review done")
+        self.fake.complete_turn(tid)
+        # alice has not registered again yet: the reply waits in her queue
+        r = srv2.store.next(C1, 5)
+        self.assertEqual((r.kind, r.text, r.sender.id), ("reply", "review done", tid))
+        self.assertEqual(len(self.fake.calls("turn/start")), 1)
 
     def test_tests_never_reach_the_real_daemon(self):
         self.assertTrue(os.environ.get("CODEX_CONTROL_SOCKET", "").startswith("/nonexistent"))
