@@ -1,0 +1,30 @@
+{
+  "route": "POST /m/heartbeat",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "heartbeat",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "load_id": "load-a1",
+        "seq": 1
+      },
+      "status": 200,
+      "response": {
+        "name": "alpha"
+      }
+    },
+    {
+      "title": "unknown session: register again",
+      "request": {
+        "session_id": "cccccccc-0000-4000-8000-000000000003",
+        "load_id": "load-c1",
+        "seq": 1
+      },
+      "status": 404,
+      "response": {
+        "error": "unknown session id cccccccc-0000-4000-8000-000000000003; register again"
+      }
+    }
+  ]
+}

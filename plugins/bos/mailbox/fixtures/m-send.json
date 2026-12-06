@@ -1,0 +1,45 @@
+{
+  "route": "POST /m/send",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "message",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "to": "beta",
+        "text": "can you review the parser?",
+        "kind": "message"
+      },
+      "status": 200,
+      "response": {
+        "message_id": "3f9c2a7b1d0e"
+      }
+    },
+    {
+      "title": "unknown target",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "to": "nobody",
+        "text": "hi",
+        "kind": "message"
+      },
+      "status": 400,
+      "response": {
+        "error": "no session named nobody; live sessions: alpha, beta"
+      }
+    },
+    {
+      "title": "reply nobody asked for",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "to": "beta",
+        "text": "hi",
+        "kind": "reply"
+      },
+      "status": 400,
+      "response": {
+        "error": "beta has not sent you a message awaiting a reply"
+      }
+    }
+  ]
+}

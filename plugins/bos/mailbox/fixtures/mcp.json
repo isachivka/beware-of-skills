@@ -1,0 +1,139 @@
+{
+  "route": "POST /mcp",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "initialize",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-06-18",
+          "capabilities": {},
+          "clientInfo": {"name": "codex-mcp-client", "version": "0.172.0"}
+        }
+      },
+      "status": 200,
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocolVersion": "2025-06-18",
+          "capabilities": {"tools": {"listChanged": false}},
+          "serverInfo": {"name": "mailbox", "title": "Local mailbox", "version": "0.1.0"},
+          "instructions": "Messages between agent sessions on this machine ..."
+        }
+      }
+    },
+    {
+      "title": "tools/list",
+      "request": {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+      "status": 200,
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "tools": [
+            {
+              "name": "sessions",
+              "description": "List the agent sessions on this machine ...",
+              "inputSchema": {"type": "object", "properties": {}},
+              "annotations": {"readOnlyHint": true, "openWorldHint": false}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "ping",
+      "request": {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+      "status": 200,
+      "response": {"jsonrpc": "2.0", "id": 3, "result": {}}
+    },
+    {
+      "title": "tools/call sessions from a hook-registered Codex",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "sessions",
+          "arguments": {},
+          "_meta": {"threadId": "dddddddd-0000-4000-8000-0000000000d1", "sessionId": "dddddddd-0000-4000-8000-0000000000d1"}
+        }
+      },
+      "status": 200,
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "content": [{"type": "text", "text": "alpha  claude-code  idle  /w/alpha  title: Alpha  tags: team=jsf"}],
+          "isError": false
+        }
+      }
+    },
+    {
+      "title": "tools/call send",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "send",
+          "arguments": {"to": "beta", "text": "parser looks fine"},
+          "_meta": {"threadId": "dddddddd-0000-4000-8000-0000000000d1"}
+        }
+      },
+      "status": 200,
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {"content": [{"type": "text", "text": "sent to beta (5a6b7c8d9e0f)"}], "isError": false}
+      }
+    },
+    {
+      "title": "tools/call failure the agent reads",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "send",
+          "arguments": {"to": "nobody", "text": "hi"},
+          "_meta": {"threadId": "dddddddd-0000-4000-8000-0000000000d1"}
+        }
+      },
+      "status": 200,
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {"content": [{"type": "text", "text": "mailbox: no session named nobody; live sessions: alpha, beta, delta"}], "isError": true}
+      }
+    },
+    {
+      "title": "unknown threadId",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "sessions", "arguments": {}, "_meta": {"threadId": "ffffffff-0000-4000-8000-000000000000"}}
+      },
+      "status": 200,
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "error": {
+          "code": -32602,
+          "message": "thread ffffffff-0000-4000-8000-000000000000 is not a live Codex session of the mailbox; ..."
+        }
+      }
+    },
+    {
+      "title": "unknown method",
+      "request": {"jsonrpc": "2.0", "id": 8, "method": "resources/list"},
+      "status": 200,
+      "response": {"jsonrpc": "2.0", "id": 8, "error": {"code": -32601, "message": "method not found: resources/list"}}
+    }
+  ]
+}

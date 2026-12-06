@@ -1,0 +1,28 @@
+{
+  "route": "POST /name",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "rename by ref",
+      "request": {
+        "ref": "reviewer",
+        "name": "alpha"
+      },
+      "status": 200,
+      "response": {
+        "name": "alpha"
+      }
+    },
+    {
+      "title": "unknown ref",
+      "request": {
+        "ref": "nobody",
+        "name": "x"
+      },
+      "status": 404,
+      "response": {
+        "error": "no session named nobody; live sessions: alpha, beta"
+      }
+    }
+  ]
+}

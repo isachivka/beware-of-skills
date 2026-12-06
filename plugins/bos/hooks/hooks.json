@@ -1,4 +1,7 @@
 {
+  "modules": [
+    "../mailbox/module/register.js"
+  ],
   "hooks": {
     "PreToolUse": [
       {

@@ -1,0 +1,12 @@
+#!/usr/bin/python3
+"""mailbox: same-machine mailbox between agent sessions."""
+import os
+import sys
+
+_here = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(_here, "..", "mailbox"))
+
+from localmail import cli  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(cli.main(sys.argv[1:]))

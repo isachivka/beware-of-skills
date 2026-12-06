@@ -1,0 +1,63 @@
+{
+  "route": "POST /m/event",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "turn start",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "load_id": "load-a1",
+        "seq": 2,
+        "type": "turn-start",
+        "turn_id": "t1"
+      },
+      "status": 200,
+      "response": {
+        "name": "alpha"
+      }
+    },
+    {
+      "title": "turn end",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "load_id": "load-a1",
+        "seq": 3,
+        "type": "turn-end",
+        "turn_id": "t1"
+      },
+      "status": 200,
+      "response": {
+        "name": "alpha"
+      }
+    },
+    {
+      "title": "stale report is dropped",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "load_id": "load-a1",
+        "seq": 2,
+        "type": "turn-start",
+        "turn_id": "t0"
+      },
+      "status": 200,
+      "response": {
+        "dropped": true,
+        "name": "alpha"
+      }
+    },
+    {
+      "title": "title",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "load_id": "load-a1",
+        "seq": 4,
+        "type": "title",
+        "title": "Alpha"
+      },
+      "status": 200,
+      "response": {
+        "name": "alpha"
+      }
+    }
+  ]
+}

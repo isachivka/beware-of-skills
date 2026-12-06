@@ -1,0 +1,22 @@
+{
+  "route": "POST /m/tag",
+  "listener": "tcp",
+  "examples": [
+    {
+      "title": "tag self",
+      "request": {
+        "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+        "tags": {
+          "team": "jsf"
+        }
+      },
+      "status": 200,
+      "response": {
+        "name": "alpha",
+        "tags": {
+          "team": "jsf"
+        }
+      }
+    }
+  ]
+}

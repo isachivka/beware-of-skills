@@ -1,0 +1,29 @@
+{
+  "route": "GET /sessions",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "sessions",
+      "status": 200,
+      "response": {
+        "sessions": [
+          {
+            "id": "bbbbbbbb-0000-4000-8000-000000000002",
+            "short": "abcde",
+            "name": "beta",
+            "aliases": [],
+            "harness": "claude-code",
+            "cwd": "/w/beta",
+            "branch": null,
+            "tags": {
+              "role": "reviewer"
+            },
+            "title": null,
+            "activity": "idle",
+            "live": true
+          }
+        ]
+      }
+    }
+  ]
+}

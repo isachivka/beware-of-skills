@@ -1,0 +1,23 @@
+{
+  "route": "POST /tag",
+  "listener": "unix",
+  "examples": [
+    {
+      "title": "tag by ref; empty value removes",
+      "request": {
+        "ref": "beta",
+        "tags": {
+          "role": "reviewer",
+          "team": ""
+        }
+      },
+      "status": 200,
+      "response": {
+        "name": "beta",
+        "tags": {
+          "role": "reviewer"
+        }
+      }
+    }
+  ]
+}
