@@ -64,6 +64,9 @@ class Budget(object):
         return self.deadline - time.monotonic()
 
 
+CODEX_SETTLE = 3  # polls (1 s apart) of a dialog-free Codex prompt before the suite types
+
+
 def wait_until(what: str, fn: Callable, budget: Budget, timeout: float = SCENARIO_TIMEOUT, every: float = 1.0):
     """fn() until it returns something truthy; Failed after timeout (or when the scenario's budget runs out)."""
     end = time.monotonic() + max(0.0, min(timeout, budget.left()))
@@ -433,17 +436,23 @@ class Run(object):
                    lambda: (self.session(p.sid) or {}).get("activity") == "idle", budget, timeout=60)
         return p
 
-    def wait_codex_prompt(self, p: Pane, budget: Budget) -> None:
+    def wait_codex_prompt(self, p: Pane, budget: Budget, settle: int = CODEX_SETTLE, every: float = 1.0) -> None:
+        """Until Codex shows its prompt with no dialog over it for `settle` polls in a row: a dialog that opens a
+        moment after the prompt (the update offer of Codex 0.166) would otherwise take the suite's first prompt,
+        and its Enter picks "Update now"."""
+        quiet = [0]
+
         def ready():
             screen = self.ag.text(p.agterm_id, p.pane, all_=False)
             key = codex_screen_key(screen)
             if key is not None:
                 self.ag.type(p.agterm_id, key, p.pane)
+                quiet[0] = 0
                 return False
-            return codex_screen_ready(screen)
+            quiet[0] = quiet[0] + 1 if codex_screen_ready(screen) else 0
+            return quiet[0] >= settle
 
-        wait_until("%s (Codex) prompt" % p.label, ready, budget, timeout=60)
-        time.sleep(1.0)
+        wait_until("%s (Codex) prompt" % p.label, ready, budget, timeout=60, every=every)
 
     def rename(self, p: Pane, new: str) -> None:
         p.name = self.name(p.sid, new)
