@@ -152,6 +152,27 @@ class RegistryTest(unittest.TestCase):
         s = reg.register("id1", "claude-code", "/w/proj")
         self.assertEqual((s.name, s.explicit, s.tags), ("mine", True, {"a": "b"}))
 
+    def test_saved_name_of_absent_session_blocks_only_during_grace(self):
+        self.reg1("id1")
+        self.reg1("id2")  # proj-2
+        reg = self.make()  # daemon restart; nobody re-registered yet
+        self.clock.t += 3599
+        self.assertEqual(reg.register("n1", "claude-code", "/w/proj").name, "proj-3")
+        self.clock.t += 2
+        self.assertEqual(reg.register("n2", "claude-code", "/w/other").name, "other")
+        reg.rename("n2", "proj-2")  # id2 never came back: free now
+        # id1 returns: its name is still free, so it gets it back
+        self.assertEqual(reg.register("id1", "claude-code", "/w/zzz").name, "proj")
+        # id2 returns but its name was taken: provisional name instead
+        self.assertEqual(reg.register("id2", "claude-code", "/w/proj").name, "proj-4")
+
+    def test_ended_name_free_right_after_prune(self):
+        self.reg1("id1")
+        self.reg.end("id1")
+        self.clock.t += 3601
+        self.reg.prune()
+        self.assertEqual(self.reg1("id2").name, "proj")
+
     def test_rename_to_ended_unpruned_name_refused(self):
         self.reg1("id1")
         self.reg1("id2")

@@ -13,6 +13,7 @@ from . import paths
 
 LIVE_WINDOW = 15.0
 PRUNE_AFTER = 3600.0
+ORPHAN_GRACE = 3600.0
 MAX_ALIASES = 16
 MAX_TAGS = 8
 MIN_PREFIX = 6
@@ -95,6 +96,7 @@ class Registry:
         self._git_branch = git_branch
         self._pid_alive = pid_alive
         self._lock = threading.RLock()
+        self._loaded_at = clock()
         self._sessions: Dict[str, Session] = {}
         saved = paths.read_json(self._dir / "names.json", {})
         self._saved: Dict[str, dict] = saved if isinstance(saved, dict) else {}
@@ -117,8 +119,11 @@ class Registry:
     # ---- names -------------------------------------------------------
 
     def _held_by_other(self, name: str, sid: str) -> bool:
+        in_grace = self._clock() - self._loaded_at <= ORPHAN_GRACE
         for oid, e in self._saved.items():
-            if oid != sid and (e.get("name") == name or name in e.get("aliases", [])):
+            if oid == sid or (oid not in self._sessions and not in_grace):
+                continue
+            if (e.get("name") == name or name in e.get("aliases", [])):
                 return True
         return False
 
