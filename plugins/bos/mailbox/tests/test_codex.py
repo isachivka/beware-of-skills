@@ -364,6 +364,38 @@ class Errors(Base):
         self.assertEqual(self.reply().text, "two done")
 
 
+class Notices(Base):
+    """I1 on the Codex side: the sender is told when Codex never got the message."""
+
+    def notice(self, timeout=5.0):
+        n = self.store.next(C1, timeout)
+        self.assertIsNotNone(n, "no notice for the sender")
+        self.assertEqual((n.kind, n.notice, n.sender.name), ("reply", True, "mailbox"))
+        return n.text
+
+    def test_refused_after_retries_is_reported(self):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.fail_next("turn/start", "thread exploded", times=3)
+        self.send(tid)
+        self.assertEqual(self.notice(), "Not delivered to bob: codex did not take the message: thread exploded")
+
+    def test_unconfirmed_delivery_is_reported(self):
+        tid = self.follow(cwd="/w/bob")
+        self.ad.turn_timeout = 0.3
+        orig = self.fake._user_message
+        self.fake._user_message = lambda t, turn_id, inp, cid: orig(t, turn_id, inp, None)  # our client id lost
+        m = self.send(tid)
+        self.assertEqual(self.notice(), "Not delivered to bob: codex did not confirm the delivery")
+        self.assertEqual(self.store.get(m.id).state, "refused")
+
+    def test_thread_closed_with_queued_message_is_reported(self):
+        tid = self.follow(cwd="/w/bob")
+        self.fake.start_turn(tid)  # busy: the message stays queued
+        self.send(tid)
+        self.fake.close_thread(tid)
+        self.assertEqual(self.notice(), "Not delivered to bob: session ended before delivery")
+
+
 class Unsubscribe(Base):
     timings = {"free_after": 0.3}
 

@@ -332,6 +332,56 @@ class DeliveryTest(InProcess):
         self.assertEqual(next(s2), {"type": "ping"})
 
 
+class NoticeTest(InProcess):
+    """I1: the sender session is told when its queued message is not delivered."""
+
+    def setUp(self):
+        super().setUp()
+        self.register(A, "/w/alpha")
+        self.register(B, "/w/beta")
+        self.alpha = StreamReader(self.open_stream(A))
+        self.beta = self.open_stream(B)
+        next(self.beta)
+
+    def send_ab(self, text="q?"):
+        st, r = self.m("/m/send", {"session_id": A, "to": "beta", "text": text, "kind": "message"})
+        self.assertEqual(st, 200, r)
+        return r["message_id"]
+
+    def notice(self):
+        self.assertTrue(wait_for(lambda: self.alpha.messages(), 3))
+        [n] = self.alpha.messages()
+        self.assertEqual((n["kind"], n["from"]["name"]), ("reply", "mailbox"))
+        return n["text"]
+
+    def test_module_drop_is_reported(self):
+        mid = self.send_ab()
+        self.assertEqual(next(self.beta)["id"], mid)
+        st, _ = self.m("/m/delivery", {"session_id": B, "message_id": mid, "fate": "refused", "reason": "prompt refused by Claude Code"})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.notice(), "Not delivered to beta: prompt refused by Claude Code")
+
+    def test_reload_is_reported(self):
+        mid = self.send_ab()
+        self.assertEqual(next(self.beta)["id"], mid)
+        self.register(B, "/w/beta", load="L2")
+        self.assertEqual(self.notice(), "Not delivered to beta: " + server.RELOADED)
+
+    def test_ended_target_is_reported(self):
+        mid = self.send_ab()
+        self.assertEqual(next(self.beta)["id"], mid)  # handed out, never reported
+        self.m("/m/end", {"session_id": B, "load_id": "L1"})
+        self.assertEqual(self.notice(), "Not delivered to beta: " + server.ENDED)
+
+    def test_send_time_refusal_gives_no_notice(self):
+        st, r = self.m("/m/send", {"session_id": A, "to": "nobody", "text": "x", "kind": "message"})
+        self.assertEqual(st, 400)
+        st, r = self.m("/m/send", {"session_id": A, "to": "beta", "text": "x", "kind": "reply"})
+        self.assertEqual(st, 400)
+        time.sleep(0.3)
+        self.assertEqual(self.alpha.messages(), [])
+
+
 class PingTest(InProcess):
     ping_interval = 0.3
 

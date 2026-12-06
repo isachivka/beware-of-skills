@@ -193,5 +193,92 @@ class MessagesTest(unittest.TestCase):
         s2.send(self.pb, self.a.name, "ans", "reply")
 
 
+
+class NoticeTest(MessagesTest):
+    """I1: a queued message that ends refused or removed is reported to its sender."""
+
+    def setUp(self):
+        super().setUp()
+        self.logged = []
+
+    def make(self):
+        return MessageStore(
+            self.reg, self.dir, can_receive=lambda s: self.refuse.get(s.id), log=lambda *a: self.logged.append(a)
+        )
+
+    def queued(self, sid):
+        return [m for m in self.store._queues.get(sid, [])]
+
+    def test_refused_message_notifies_sender(self):
+        m, _ = self.store.send(self.pa, self.b.name, "q", "message")
+        self.store.next(self.b.id, 0)
+        self.store.report(self.b.id, m.id, "refused", "prompt refused by Claude Code")
+        [n] = self.queued(self.a.id)
+        self.assertEqual((n.kind, n.notice, n.sender.id, n.sender.name), ("reply", True, None, "mailbox"))
+        self.assertEqual(n.text, "Not delivered to %s: prompt refused by Claude Code" % self.b.name)
+        self.assertEqual(
+            frames.frame_reply(n.sender.name, n.text),
+            "Reply from mailbox via mailbox:\n\n%s\n\n(This is a reply. Do not answer it.)" % n.text,
+        )
+        # no owed credit used or created: alpha still cannot reply to beta, beta's credit was returned
+        self.assertEqual(self.store._owed.get((self.b.id, self.a.id), 0), 0)
+        self.assertEqual(self.store._owed.get((self.a.id, self.b.id), 0), 0)
+        with self.assertRaises(SendError):
+            self.store.send(self.pb, self.a.name, "late answer", "reply")
+
+    def test_removed_messages_notify_sender_each(self):
+        m1, _ = self.store.send(self.pa, self.b.name, "1", "message")
+        m2, _ = self.store.send(self.pa, self.b.name, "2", "message")
+        self.store.next(self.b.id, 0)
+        self.store.drop_for(self.b.id, "session ended before delivery")
+        texts = [n.text for n in self.queued(self.a.id)]
+        self.assertEqual(texts, ["Not delivered to %s: session ended before delivery" % self.b.name] * 2)
+
+    def test_no_notice_for_cli_sender_reply_or_taken(self):
+        m, _ = self.store.send(self.cli, self.b.name, "from cli", "message")
+        self.store.next(self.b.id, 0)
+        self.store.report(self.b.id, m.id, "refused", "x")
+        q, _ = self.store.send(self.pb, self.a.name, "q", "message")  # beta owes nothing; alpha owes beta
+        r, _ = self.store.send(self.pa, self.b.name, "answer", "reply")
+        self.store.next(self.b.id, 0)
+        self.store.report(self.b.id, r.id, "refused", "x")
+        t, _ = self.store.send(self.pa, self.b.name, "t", "message")
+        self.store.next(self.b.id, 0)
+        self.store.report(self.b.id, t.id, "taken")
+        self.assertEqual([n for n in self.queued(self.a.id) if n.notice], [])
+        self.assertEqual(self.queued(self.b.id), [])
+
+    def test_failed_notice_is_only_logged(self):
+        m, _ = self.store.send(self.pa, self.b.name, "q", "message")
+        self.store.next(self.b.id, 0)
+        self.store.report(self.b.id, m.id, "refused", "gone")
+        [n] = self.queued(self.a.id)
+        self.store.next(self.a.id, 0)
+        self.store.report(self.a.id, n.id, "refused", "alpha reloaded")
+        self.assertEqual(self.queued(self.a.id), [])
+        self.assertEqual(self.queued(self.b.id), [])
+        self.assertTrue(any("notice" in a[0] and "not delivered" in a[0] for a in self.logged))
+        # a dropped notice is only logged too
+        m2, _ = self.store.send(self.pa, self.b.name, "q2", "message")
+        self.store.drop_for(self.b.id, "ended")
+        self.store.drop_for(self.a.id, "ended")
+        self.assertEqual(self.store._queues, {})
+
+    def test_sender_gone_is_only_logged(self):
+        m, _ = self.store.send(self.pa, self.b.name, "q", "message")
+        self.reg.end(self.a.id)
+        self.store.drop_for(self.b.id, "ended")
+        self.assertEqual(self.queued(self.a.id), [])
+        self.assertTrue(self.logged)
+
+    def test_notice_survives_reload(self):
+        m, _ = self.store.send(self.pa, self.b.name, "q", "message")
+        self.store.drop_for(self.b.id, "ended")
+        s2 = self.make()
+        s2.load()
+        n = s2.next(self.a.id, 0)
+        self.assertEqual((n.notice, n.kind, n.sender.name), (True, "reply", "mailbox"))
+
+
 if __name__ == "__main__":
     unittest.main()

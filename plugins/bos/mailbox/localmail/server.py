@@ -361,7 +361,9 @@ class Server(object):
                 self.log("re-exec did not reach %s (this is %s); not re-execing again for it", wanted, VERSION)
             self.token = guard.load_or_create_token(self.dir)
             self.registry = Registry(self.dir)
-            self.store = MessageStore(self.registry, self.dir, can_receive=self._can_receive)
+            self.store = MessageStore(
+                self.registry, self.dir, can_receive=self._can_receive, log=lambda *a: self.log(*a)
+            )
             self.store.load()
             self.adapter = codex.CodexAdapter(
                 self.registry,

@@ -36,6 +36,7 @@ class Message:
     state: str = "queued"
     reason: Optional[str] = None
     now: bool = False  # mailbox send --now: steer a running Codex turn
+    notice: bool = False  # the server's own "not delivered" notice: never itself reported back
 
     def to_json(self) -> dict:
         return {
@@ -47,6 +48,7 @@ class Message:
             "state": self.state,
             "reason": self.reason,
             "now": self.now,
+            "notice": self.notice,
         }
 
     @staticmethod
@@ -62,6 +64,7 @@ class Message:
             state="queued" if state == "at-session" else state,
             reason=d.get("reason"),
             now=bool(d.get("now", False)),
+            notice=bool(d.get("notice", False)),
         )
 
 
@@ -75,10 +78,12 @@ class MessageStore:
         registry: Registry,
         state_dir: Path,
         can_receive: Optional[Callable[[Session], Optional[str]]] = None,
+        log: Optional[Callable[..., None]] = None,
     ):
         self._reg = registry
         self._dir = Path(state_dir) / "sessions"
         self._can_receive = can_receive or (lambda s: None)
+        self._log = log or (lambda *a: None)
         self._cond = threading.Condition()
         self._queues: Dict[str, List[Message]] = {}
         self._owed: Dict[Tuple[str, str], int] = {}
@@ -253,10 +258,13 @@ class MessageStore:
                     self._owed[k] -= 1
             self._finish(m, fate, reason if fate == "refused" else None)
             self._persist(session_id)
+        if fate == "refused":
+            self.notify_undelivered(m, reason or "refused")
 
     def drop_for(self, session_id: str, reason: str) -> None:
         with self._cond:
-            for m in self._queues.pop(session_id, []):
+            dropped = self._queues.pop(session_id, [])
+            for m in dropped:
                 self._finish(m, "removed", reason)
             for k in [k for k in self._owed if k[0] == session_id]:
                 del self._owed[k]
@@ -265,6 +273,41 @@ class MessageStore:
             except OSError:
                 pass
             self._cond.notify_all()
+        for m in dropped:
+            self.notify_undelivered(m, reason)
+
+    # ---- notices -----------------------------------------------------
+
+    def notify_undelivered(self, m: Message, reason: str) -> Optional[Message]:
+        """Tell the session that sent `m` it was not delivered: a reply from `mailbox` that bypasses the reply
+        rule (no owed credit used or created). Only for messages from a session; a notice is never itself
+        reported back (a failed one is only logged)."""
+        if m.notice:
+            self._log("notice %s to %s not delivered: %s", m.id, m.to_id, reason)
+            return None
+        if m.kind != "message" or m.sender.id is None:
+            return None
+        target = self._reg.get(m.to_id)
+        shown = target.name if target is not None else m.to_id
+        sender = self._reg.get(m.sender.id)
+        if sender is None or sender.ended or sender.harness == "codex-hooked":
+            self._log("message %s to %s not delivered (%s); its sender %s cannot be told", m.id, shown, reason, m.sender.name)
+            return None
+        text = frames.UNDELIVERED.format(name=shown, reason=reason)
+        n = Message(
+            uuid.uuid4().hex[:12],
+            Party(None, frames.NOTICE_SENDER, frames.NOTICE_SENDER),
+            sender.id,
+            "reply",
+            text,
+            notice=True,
+        )
+        with self._cond:
+            self._queues.setdefault(sender.id, []).append(n)
+            self._persist(sender.id)
+            self._cond.notify_all()
+        self._log("message %s to %s not delivered (%s); notice %s to %s", m.id, shown, reason, n.id, sender.name)
+        return n
 
     def get(self, message_id: str) -> Optional[Message]:
         """A message by id, queued or finished (recent history only)."""
