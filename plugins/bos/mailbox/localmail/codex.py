@@ -147,8 +147,8 @@ class _Turn(object):
 
     def answer(self) -> str:
         for phase, text in reversed(list(self.agents.values())):
-            if phase != "commentary" and text and text.strip():
-                return text
+            if phase != "commentary":
+                return text if text and text.strip() else frames.EMPTY_ANSWER
         return frames.EMPTY_ANSWER
 
 
@@ -167,6 +167,7 @@ class _Thread(object):
         self.id = tid
         self.followed = False  # registered as a session
         self.subscribed = False
+        self.leaving = False  # thread/unsubscribe in flight: no delivery starts meanwhile
         self.need_resume = True
         self.next_try = 0.0
         self.attempts = 0
@@ -274,6 +275,7 @@ class CodexAdapter(object):
             self._cond.notify_all()
         if conn is not None:
             conn.close()
+        self.store.wake()
         me = threading.current_thread()
         for w in list(self._workers):  # they put back what they hold before we return
             if w is not me:
@@ -360,14 +362,7 @@ class CodexAdapter(object):
                     touch.append(ts.id)
                 if (not ts.followed or ts.need_resume) and ts.next_try <= now:
                     due.append(ts)
-                elif (
-                    ts.followed
-                    and ts.subscribed
-                    and not ts.busy
-                    and not ts.delivering
-                    and not ts.deliveries
-                    and now - ts.last_active >= self.free_after
-                ):
+                elif self._free(ts, now):
                     unsub.append(ts)
         for ts in ends:
             self._end(ts.id, "no longer loaded")
@@ -379,12 +374,33 @@ class CodexAdapter(object):
         for ts in due:
             self._follow(conn, ts)
         for ts in unsub:
-            r = conn.call("thread/unsubscribe", {"threadId": ts.id})
-            with self._cond:
-                ts.subscribed = False
-                ts.turn_id = None
-                ts.turns.clear()  # no turn notifications reach us now; nothing of ours is in flight
-            self.log("codex: left %s (%s)", ts.id, r.get("status"))
+            with self._cond:  # decided and marked under the lock a delivery takes to start
+                if not self._free(ts, self.clock()):
+                    continue
+                ts.leaving, ts.subscribed = True, False
+            try:
+                r = conn.call("thread/unsubscribe", {"threadId": ts.id})
+                self.log("codex: left %s (%s)", ts.id, r.get("status"))
+            finally:
+                with self._cond:
+                    ts.leaving = False
+                    ts.turn_id = None
+                    ts.turns.clear()  # no turn notifications reach us now; no delivery started meanwhile
+                    self._cond.notify_all()
+
+    def _free(self, ts: _Thread, now: float) -> bool:
+        """Nothing of ours on the thread for free_after: we may leave it. Called under the lock."""
+        return (
+            ts.followed
+            and ts.subscribed
+            and not ts.leaving
+            and not ts.gone
+            and not ts.busy
+            and not ts.delivering
+            and not ts.deliveries
+            and now - ts.last_active >= self.free_after
+            and self.store.pending(ts.id) == 0
+        )
 
     def _resume(self, conn: _Conn, ts: _Thread, with_turns: bool = False) -> dict:
         """thread/resume (subscribes); updates the thread's state from the answer."""
@@ -413,7 +429,7 @@ class CodexAdapter(object):
 
     def _follow(self, conn: _Conn, ts: _Thread) -> None:
         with self._cond:
-            with_turns = any(d.taken and not d.done for d in ts.deliveries.values())
+            with_turns = any(not d.done and (d.taken or d.turn_id) for d in ts.deliveries.values())
         try:
             r = self._resume(conn, ts, with_turns)
         except RpcError as e:
@@ -528,8 +544,9 @@ class CodexAdapter(object):
                 turn = p.get("turn") or {}
                 if ts is not None and turn.get("id"):
                     self._ingest_items(ts, turn["id"], turn.get("items") or [])
-                    if ts.turn_id == turn["id"]:
+                    if ts.turn_id in (None, turn["id"]):
                         ts.turn_id = None
+                        ts.busy = False
                     ts.last_active = self.clock()
                     self._turn_done(ts, turn["id"])
             elif method in ("item/started", "item/completed"):
@@ -597,7 +614,7 @@ class CodexAdapter(object):
 
     def _worker(self, ts: _Thread) -> None:
         while not self._stopped.is_set() and not ts.gone:
-            m = self.store.next(ts.id, 0.5)
+            m = self.store.next(ts.id, 0.5, cancelled=lambda: self._stopped.is_set() or ts.gone)
             if m is None:
                 continue
             if ts.gone:
@@ -621,15 +638,22 @@ class CodexAdapter(object):
         text = frames.frame_reply(shown, m.text) if m.kind == "reply" else frames.frame_message(shown, m.text)
         return [{"type": "text", "text": text, "text_elements": []}]
 
-    def _wait_ready(self, ts: _Thread, idle: bool) -> Optional[_Conn]:
-        """The connection once connected (and, with idle, the thread not busy); None when stopped or gone."""
+    def _wait_ready(self, ts: _Thread, overtake: bool = False):
+        """(connection, None) once connected and the thread is free to take a turn; (None, None) when
+        stopped or gone. With overtake, (connection, message) for a queued `now` message while a turn
+        that is not ours runs: it steers that turn ahead of the message we hold."""
         with self._cond:
             while True:
                 if self._stopped.is_set() or ts.gone:
-                    return None
+                    return None, None
                 conn = self._current()
-                if conn is not None and not (idle and ts.busy):
-                    return conn
+                if conn is not None and not ts.leaving:
+                    if not ts.busy:
+                        return conn, None
+                    if overtake:
+                        n = self.store.take_now(ts.id)
+                        if n is not None:
+                            return conn, n
                 self._cond.wait(0.5)
 
     def _refuse(self, ts: _Thread, m: Message, reason: str) -> None:
@@ -638,25 +662,36 @@ class CodexAdapter(object):
 
     def _deliver(self, ts: _Thread, m: Message) -> None:
         d = _Delivery(m)
+        # the worker holds no turn of ours now, so a running turn is someone else's: steer into it
         if m.now and self._steer(ts, d):
             self._await(ts, d)
             return
         errors = 0
         while True:
-            conn = self._wait_ready(ts, idle=True)
+            conn, now_msg = self._wait_ready(ts, overtake=True)
+            if now_msg is not None:
+                self._overtake(ts, now_msg)
+                continue
             if conn is None:
                 if not ts.gone:
                     self.store.requeue_front(m)
                 return
+            started = False
             try:
-                if not ts.subscribed:
-                    self._resume(conn, ts)
-                    with self._cond:
-                        if ts.busy:
-                            continue
                 with self._cond:
+                    need = not ts.subscribed
+                if need:
+                    self._resume(conn, ts)
+                    continue  # readiness is checked again
+                with self._cond:
+                    if ts.leaving or not ts.subscribed or ts.busy:
+                        continue
                     ts.deliveries[d.cid] = d
-                conn.call("turn/start", {"threadId": ts.id, "input": self._input(m), "clientUserMessageId": d.cid})
+                started = True
+                r = conn.call("turn/start", {"threadId": ts.id, "input": self._input(m), "clientUserMessageId": d.cid})
+                with self._cond:
+                    if d.turn_id is None:
+                        d.turn_id = (r.get("turn") or {}).get("id")
                 break
             except RpcError as e:
                 with self._cond:
@@ -676,26 +711,37 @@ class CodexAdapter(object):
                         ts.deliveries.pop(d.cid, None)
                 if taken:
                     break
-                if e.sent:
+                if started and e.sent:
                     self._refuse(ts, m, "the connection to codex was lost before the delivery was confirmed")
                     return
+                # nothing of ours reached codex: wait for the reconnect and try again
         self._await(ts, d)
 
+    def _overtake(self, ts: _Thread, n: Message) -> None:
+        """A `now` message steers the running turn ahead of the message the worker holds."""
+        d = _Delivery(n)
+        if self._steer(ts, d):
+            self._await(ts, d)
+            return
+        n.now = False  # could not steer: it goes next as a normal turn
+        self.store.requeue_front(n)
+
     def _steer(self, ts: _Thread, d: _Delivery) -> bool:
-        """--now on a running turn: turn/steer. False: deliver normally."""
+        """turn/steer into the running turn. False: deliver normally."""
         conn = self._current()
         if conn is None:
             return False
         with self._cond:
-            if not ts.busy:
+            if not ts.busy or ts.leaving:
                 return False
             known = ts.subscribed and ts.turn_id is not None
+        steered = False
         try:
             if not known:
                 self._resume(conn, ts, with_turns=True)
             with self._cond:
                 turn_id = ts.turn_id
-                if not ts.busy or turn_id is None:
+                if not ts.busy or ts.leaving or turn_id is None:
                     return False
                 ts.deliveries[d.cid] = d
             params = {
@@ -704,13 +750,14 @@ class CodexAdapter(object):
                 "clientUserMessageId": d.cid,
                 "expectedTurnId": turn_id,
             }
+            steered = True
             r = conn.call("turn/steer", params)
         except (RpcError, Lost) as e:
             with self._cond:
                 if d.taken:
                     return True
                 ts.deliveries.pop(d.cid, None)
-            if isinstance(e, Lost) and e.sent:
+            if isinstance(e, Lost) and e.sent and steered:
                 self._refuse(ts, d.msg, "the connection to codex was lost before the delivery was confirmed")
                 return True  # _await sees the refused state
             self.log("codex: cannot steer %s (%s); delivering normally", ts.id, getattr(e, "message", e))
@@ -727,7 +774,7 @@ class CodexAdapter(object):
         deadline = self.clock() + self.turn_timeout
         try:
             with self._cond:
-                while not d.taken and not ts.gone and not self._stopped.is_set():
+                while not d.taken and not d.done and not ts.gone and not self._stopped.is_set():
                     left = deadline - self.clock()
                     if left <= 0:
                         break

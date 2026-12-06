@@ -154,7 +154,12 @@ class MessageStore:
                 k = (target.id, _key(sender.id))
                 self._owed[k] = self._owed.get(k, 0) + 1
             m = Message(uuid.uuid4().hex[:12], sender, target.id, kind, text, now=bool(now))
-            self._queues.setdefault(target.id, []).append(m)
+            q = self._queues.setdefault(target.id, [])
+            if m.now:  # jumps ahead of every queued message that is not itself `now`
+                i = next((i for i, x in enumerate(q) if x.state == "queued" and not x.now), len(q))
+                q.insert(i, m)
+            else:
+                q.append(m)
             self._persist(target.id)
             self._cond.notify_all()
         note = None
@@ -172,10 +177,15 @@ class MessageStore:
                 return m
         return None
 
-    def next(self, session_id: str, timeout: float) -> Optional[Message]:
+    def next(
+        self, session_id: str, timeout: float, cancelled: Optional[Callable[[], bool]] = None
+    ) -> Optional[Message]:
+        """The next queued message, handed out (at-session). None on timeout, or once cancelled() after wake()."""
         deadline = time.monotonic() + max(0.0, timeout)
         with self._cond:
             while True:
+                if cancelled is not None and cancelled():
+                    return None
                 m = self._head(session_id)
                 if m is not None:
                     m.state = "at-session"
@@ -185,6 +195,26 @@ class MessageStore:
                 if left <= 0:
                     return None
                 self._cond.wait(left)
+
+    def wake(self) -> None:
+        """Wake every waiter in next() (they re-check their own stop conditions)."""
+        with self._cond:
+            self._cond.notify_all()
+
+    def take_now(self, session_id: str) -> Optional[Message]:
+        """The first queued `now` message of the session, handed out (at-session); None if there is none."""
+        with self._cond:
+            for m in self._queues.get(session_id, []):
+                if m.state == "queued" and m.now:
+                    m.state = "at-session"
+                    self._persist(session_id)
+                    return m
+            return None
+
+    def pending(self, session_id: str) -> int:
+        """Messages of the session not yet reported (queued or at-session)."""
+        with self._cond:
+            return len(self._queues.get(session_id, []))
 
     def in_flight(self, session_id: str) -> List[Message]:
         """Items handed to the session (at-session) and not yet reported, in queue order."""

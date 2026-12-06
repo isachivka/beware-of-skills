@@ -203,6 +203,25 @@ class Delivery(Base):
         self.send(tid)
         self.assertEqual(self.reply().text, frames.EMPTY_ANSWER)
 
+    def test_blank_last_answer_is_empty_even_after_a_draft(self):
+        tid = self.follow()
+        self.answer_with(("a draft", "partial_answer"), ("", "final_answer"))
+        self.send(tid)
+        self.assertEqual(self.reply().text, frames.EMPTY_ANSWER)
+
+    def test_turn_completed_alone_frees_the_thread(self):
+        tid = self.follow()
+        self.fake.start_turn(tid)
+        self.answer_with(("next", "final_answer"))
+        self.send(tid)
+        # the daemon reports the end of the person's turn without a status change
+        with self.fake.lock:
+            t = self.fake.thread(tid)
+            turn, t.turn = t.turn, None
+            t.status = {"type": "idle"}
+        self.fake.subscribed_notify(tid, "turn/completed", {"threadId": tid, "turn": dict(turn, status="completed")})
+        self.assertEqual(self.reply().text, "next")
+
     def test_answer_from_turn_completed_items(self):
         tid = self.follow()
         self.fake.complete_with_items = True
@@ -367,6 +386,70 @@ class Unsubscribe(Base):
         time.sleep(0.2)  # not followed again: the daemon no longer lists it
         self.assertTrue(self.reg.get(tid).ended)
 
+    def test_message_arriving_as_the_poll_decides_blocks_unsubscribe(self):
+        tid = self.follow()
+        self.fake.on_turn_start = None
+        sent = []
+        touch = self.reg.touch
+
+        def racing_touch(sid):
+            # the poll has just judged the thread free; a message lands before it unsubscribes
+            ts = self.ad._threads.get(sid)
+            if not sent and ts is not None and ts.subscribed and time.monotonic() - ts.last_active >= 0.3:
+                sent.append(self.send(tid))
+            return touch(sid)
+
+        self.reg.touch = racing_touch
+        self.assertTrue(wait_for(lambda: sent, timeout=3))
+        self.assertTrue(wait_for(lambda: self.store.get(sent[0].id).state == "taken"))
+        self.assertEqual(self.fake.calls("thread/unsubscribe"), [])
+        self.assertTrue(self.fake.subscribers(tid))
+        self.fake.agent_message(tid, "answered")
+        self.fake.complete_turn(tid)
+        self.assertEqual(self.reply().text, "answered")
+
+    def test_delivery_waits_for_an_unsubscribe_in_flight(self):
+        tid = self.follow()
+        entered, release = threading.Event(), threading.Event()
+        orig = self.fake._m_thread_unsubscribe
+
+        def slow(conn, params, after):
+            entered.set()
+            release.wait(5)
+            return orig(conn, params, after)
+
+        self.fake._m_thread_unsubscribe = slow
+        self.assertTrue(entered.wait(3))
+        self.answer_with(("after leaving", "final_answer"))
+        self.send(tid)
+        time.sleep(0.3)
+        self.assertEqual(self.turn_starts(), [])
+        release.set()
+        self.assertEqual(self.reply().text, "after leaving")
+        methods = [r.get("method") for r in self.fake.requests]
+        u = methods.index("thread/unsubscribe")
+        self.assertIn("thread/resume", methods[u:methods.index("turn/start")])
+
+    def test_lost_resume_before_turn_start_is_retried(self):
+        tid = self.follow()
+        self.fake.wait_call("thread/unsubscribe", timeout=3)
+        self.ad.free_after = 60.0
+        orig = self.fake._m_thread_resume
+        dropped = []
+
+        def drop_once(conn, params, after):
+            if not dropped:
+                dropped.append(1)
+                conn.drop()
+                raise OSError("dropped")
+            return orig(conn, params, after)
+
+        self.fake._m_thread_resume = drop_once
+        self.answer_with(("made it", "final_answer"))
+        m = self.send(tid)
+        self.assertEqual(self.reply().text, "made it")
+        self.assertEqual(self.store.get(m.id).state, "taken")
+
     def test_not_unsubscribed_while_busy(self):
         tid = self.follow()
         self.fake.start_turn(tid)
@@ -454,6 +537,46 @@ class Steer(Base):
         self.fake.agent_message(tid, "both handled")
         self.fake.complete_turn(tid)
         self.assertEqual(self.reply().text, frames.MERGED_NOTICE)
+
+    def test_now_overtakes_a_message_waiting_for_a_foreign_turn(self):
+        tid = self.follow()
+        running = self.fake.start_turn(tid, "the person's prompt")
+        m1 = self.send(tid, "first")
+        self.assertTrue(wait_for(lambda: self.store.get(m1.id).state == "at-session"))
+        n = self.send(tid, "urgent", now=True)
+        st = self.fake.wait_call("turn/steer")[0]["params"]
+        self.assertEqual((st["expectedTurnId"], st["clientUserMessageId"]), (running, "mailbox-message-" + n.id))
+        self.assertTrue(wait_for(lambda: self.store.get(n.id).state == "taken"))
+        self.assertEqual(self.store.get(m1.id).state, "at-session")
+        self.answer_with(("first done", "final_answer"))
+        self.fake.agent_message(tid, "both")
+        self.fake.complete_turn(tid)
+        self.assertEqual(self.reply().text, frames.MERGED_NOTICE)
+        self.assertEqual(self.reply().text, "first done")
+        self.assertEqual([c["params"]["clientUserMessageId"] for c in self.turn_starts()], ["mailbox-message-" + m1.id])
+
+    def test_now_waits_for_our_own_turn_then_goes_next(self):
+        tid = self.follow()
+        self.fake.on_turn_start = None
+        m1 = self.send(tid, "first")
+        self.assertTrue(wait_for(lambda: self.store.get(m1.id).state == "taken"))
+        m2 = self.send(tid, "second")
+        n = self.send(tid, "urgent", now=True)
+        time.sleep(0.3)
+        self.assertEqual(self.fake.calls("turn/steer"), [])
+        self.assertEqual(self.store.get(n.id).state, "queued")
+        self.fake.agent_message(tid, "one")
+        self.fake.complete_turn(tid)
+        self.assertEqual(self.reply().text, "one")
+        self.assertTrue(wait_for(lambda: len(self.turn_starts()) == 2))
+        self.assertTrue(wait_for(lambda: self.store.get(n.id).state == "taken"))
+        self.answer_with(("two", "final_answer"))
+        self.fake.agent_message(tid, "urgent done")
+        self.fake.complete_turn(tid)
+        self.assertEqual(self.reply().text, "urgent done")
+        self.assertEqual(self.reply().text, "two")
+        ids = [c["params"]["clientUserMessageId"] for c in self.turn_starts()]
+        self.assertEqual(ids, ["mailbox-message-" + x for x in (m1.id, n.id, m2.id)])
 
     def test_now_on_unsubscribed_busy_thread_learns_turn_id(self):
         tid = self.follow()
