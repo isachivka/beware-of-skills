@@ -95,3 +95,13 @@ def test_refusal_lines():
     assert mod.REFUSED_RE.findall(text) == [
         "  ⎿  Can't restart while work is running in the background. Wait."]
     assert mod.RESTARTED_RE.search(text)
+
+
+def test_typed_key_alone_means_the_box_held_a_suggestion():
+    assert mod.only_typed_key(mod.composer("%s\n❯\xa0/\n%s" % (RULE, RULE)), "/")
+
+
+def test_typed_key_after_a_draft_means_real_text():
+    box = mod.composer("%s\n❯\xa0оставь комментарии/\n%s" % (RULE, RULE))
+    assert not mod.only_typed_key(box, "/")
+    assert not mod.only_typed_key(None, "/")
