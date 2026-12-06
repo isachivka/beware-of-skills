@@ -145,6 +145,43 @@ class CliTests(unittest.TestCase):
         self.assertEqual(selftest._bumped("1.2"), "1.2.1")
 
 
+UPDATE_OFFER = """  >_ OpenAI Codex (v0.166.0)
+  Update available · 0.166.0 → 0.174.0
+› 1. Update now (runs `npm install -g @openai/codex`)
+  2. Skip
+  3. Skip until next version
+"""
+
+
+class FakeAgterm(object):
+    def __init__(self, screens):
+        self.screens = list(screens)
+        self.typed = []
+
+    def text(self, sid, pane=None, all_=True):
+        return self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
+
+    def type(self, sid, text, pane=None):
+        self.typed.append(text)
+
+
+class WaitCodexPromptTests(unittest.TestCase):
+    def wait(self, screens):
+        run = mock.Mock()
+        run.ag = FakeAgterm(screens)
+        p = selftest.Pane("x", "codex", "sid", "/tmp")
+        selftest.Run.wait_codex_prompt(run, p, selftest.Budget(30), settle=3, every=0.0)
+        return run.ag
+
+    def test_a_dialog_after_the_prompt_is_closed_before_typing(self):
+        ag = self.wait([CODEX_READY, UPDATE_OFFER, CODEX_READY, CODEX_READY, CODEX_READY])
+        self.assertEqual(ag.typed, ["\x1b"])
+        self.assertEqual(ag.screens, [CODEX_READY])  # it waited for three quiet polls after the dialog
+
+    def test_hooks_review_then_prompt(self):
+        self.assertEqual(self.wait([HOOKS_REVIEW, CODEX_READY]).typed, ["\x1b"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
