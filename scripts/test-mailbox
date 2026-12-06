@@ -3,5 +3,8 @@
 set -e
 cd "$(dirname "$0")/.."
 /usr/bin/python3 -m unittest discover -s plugins/bos/mailbox/tests -t plugins/bos/mailbox "$@"
-# Node tests are added by a later task:
-# node --test plugins/bos/mailbox/tests/node
+if command -v node >/dev/null 2>&1; then
+  node --test 'plugins/bos/mailbox/module/test/*.test.mjs'
+else
+  echo "test-mailbox: node not found; skipping the Claude Code module tests" >&2
+fi
