@@ -547,7 +547,19 @@ test('a healthy session shows no status line, and a cleared problem leaves none'
   host.server.renameOnTitle = (title) => title.toLowerCase().replace(/\s+/g, '-')
   host.files.set(host.transcript, '{"type":"ai-title","aiTitle":"Fix Parser","sessionId":"S1"}\n')
   await host.advance(5000)
-  assert.ok(!host.statusLine, `no status expected, got ${host.statusLine}`)
+  assert.equal(host.statusLine, undefined)
+})
+
+test('a problem that clears removes the status line instead of leaving it empty', async () => {
+  const host = await started()
+  host.server.stop()
+  host.onDetach = () => {}
+  await host.advance(5000)
+  assert.equal(host.statusLine, 'mailbox not reachable')
+  host.server.start()
+  await host.advance(5000)
+  await settle(100)
+  assert.equal(host.statusLine, undefined)
 })
 
 test('after /clear, an unconfirmed report goes out under the session it belongs to', async () => {
