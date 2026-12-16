@@ -177,7 +177,8 @@ function createMailbox($) {
   const clearStatus = () => {
     if (!shownProblem) return
     shownProblem = false
-    $.ui.status('')
+    // undefined removes the line; '' leaves an empty "⚠ bos:" behind
+    $.ui.status(undefined)
   }
 
   async function resolveStateDir() {
