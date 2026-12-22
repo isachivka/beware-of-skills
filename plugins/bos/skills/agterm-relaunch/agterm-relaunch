@@ -41,7 +41,8 @@ UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 RESUME_RE = re.compile(r"--resume (%s)" % UUID)
 CTRL_C, CTRL_U, ESC, ENTER = "\x03", "\x15", "\x1b", "\r"
 READY_RE = re.compile(r"^❯(?:[ \xa0]|$)")
-RULE_RE = re.compile(r"^\s*─{10,}\s*$")
+# the top rule of the box carries the name of a renamed session: `──── name ─`
+RULE_RE = re.compile(r"^\s*─{10,}(?: .* ─+)?\s*$")
 MENU_ROW_RE = re.compile(r"^  (❯ |  )([/…]\S*)\s{2,}(\S.*)$")
 ECHO_RE = re.compile(r"^❯[ \xa0]")
 RESTARTED_RE = re.compile(r"Session resumed|Successfully (?:updated|downgraded) from")
