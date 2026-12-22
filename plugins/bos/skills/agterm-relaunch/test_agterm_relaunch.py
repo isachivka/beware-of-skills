@@ -97,7 +97,8 @@ class Pane:
                  cwd="/Users/x/proj", claude_id=SID, argv=None, ws="ws", name="sess",
                  builtin=True, ghost=False, update_pending=False, box="", busy=False,
                  bg_work=False, refuse=None, exit_id=None, shell_cwd=None, bos_after=False,
-                 builtin_after=True, folder_after=None, narrow=False, status=None):
+                 builtin_after=True, folder_after=None, narrow=False, status=None,
+                 menu_above=False):
         self.sid, self.pane, self.cwd, self.ws, self.name = sid, pane, cwd, ws, name
         self.claude_id = claude_id
         self.argv = argv or ["/Users/x/.local/bin/claude", "--dangerously-skip-permissions"]
@@ -110,6 +111,7 @@ class Pane:
         self.folder = os.path.basename(cwd)
         self.folder_after = folder_after
         self.narrow = narrow
+        self.menu_above = menu_above
         self.status = status
         self.mode = "prompt"
         self.hist = ["⏺ some earlier answer", ""]
@@ -129,12 +131,14 @@ class Pane:
         q = self.box[1:]
         return [r for r in rows if q and q in r[0]]
 
+    def drawn_menu(self):
+        rows = self.menu() if self.box.startswith("/") else []
+        return ["  %s%-46s%s" % ("❯ " if i == 0 else "  ", name, desc)
+                for i, (name, desc) in enumerate(rows)]
+
     def under_box(self):
-        if self.box.startswith("/") and self.menu():
-            out = []
-            for i, (name, desc) in enumerate(self.menu()):
-                out.append("  %s%-46s%s" % ("❯ " if i == 0 else "  ", name, desc))
-            return out
+        if self.drawn_menu() and not self.menu_above:
+            return self.drawn_menu()
         out = []
         if self.bos_line:
             out.append("  ⚠ bos: mailbox: something")
@@ -153,7 +157,11 @@ class Pane:
         if self.mode == "dialog":
             return "\n".join(self.hist + [
                 "", " Background work is running", "", " ❯ 1. Stay", "   2. Exit anyway"])
-        return "\n".join(self.hist + [RULE, "❯" + NB + self.box, RULE] + self.under_box())
+        above = self.drawn_menu() if self.menu_above else []
+        # the menu covers the last lines of the conversation, it does not push them up
+        shown = self.hist[:len(self.hist) - len(above)] if above else self.hist
+        return "\n".join(shown + above + [RULE, "❯" + NB + self.box, RULE]
+                         + self.under_box())
 
     # keystrokes
     def type(self, s):
@@ -356,6 +364,64 @@ def test_narrow_menu_with_cut_ghost_on_top_is_not_builtin():
     assert mod.menu_top(text)[0] == "…-selftest-ghost"
     assert not mod.is_builtin(*mod.menu_top(text))
     assert mod.builtin_listed(text)
+
+
+# claude 2.1.356 draws the menu over the lines above the box, the status line stays below
+REAL_MENU_ABOVE = """\
+❯ /restart
+  ⎿ {nb}Session resumed
+
+  ❯ /restart                                             Restart Claude Code and keep this session
+    /deep-research                                       [dynamic workflow] Deep research harness — fan-out web searches, fetch sources, adversarially verify
+                                                                            claims, synthesize a cited report.
+    /anthropic-skills:deep-research                      Use this skill when the user's prompt requires (1) researching a topic across multiple sources, comparing
+                                                         options or alternatives, analyzing trends or history, understanding markets or industries, or reviewing …
+{rule}
+❯{nb}/restart
+{rule}
+  ➜ proj (main) Opus 5.5 effort:medium
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+""".format(rule=RULE, nb=NB)
+
+
+def test_real_menu_above_the_box():
+    assert mod.is_builtin(*mod.menu_top(REAL_MENU_ABOVE))
+    assert [r[1] for r in mod.menu_rows(REAL_MENU_ABOVE)] == [
+        "/restart", "/deep-research", "/anthropic-skills:deep-research"]
+    assert mod.builtin_listed(REAL_MENU_ABOVE)
+    assert mod.history(REAL_MENU_ABOVE) == ["❯ /restart", "  ⎿ " + NB + "Session resumed"]
+
+
+def test_menu_text_in_the_conversation_is_not_the_menu():
+    # no slash command in the box: rows above it are conversation
+    text = REAL_MENU_ABOVE.replace("❯" + NB + "/restart", "❯" + NB)
+    assert mod.menu_rows(text) == []
+    assert "  ❯ /restart" in "\n".join(mod.history(text))
+    # a quoted menu the real one is drawn right under: which row is highlighted is unclear
+    row = "  ❯ /restart          Restart Claude Code and keep this session\n"
+    real = "  ❯ /bos:agterm-restart          Restart every Claude Code\n"
+    text = row + real + "%s\n❯%s/restart\n%s\n" % (RULE, NB, RULE)
+    assert mod.menu_top(text) == (None, None)
+
+
+@pytest.mark.parametrize("ghost", [False, True])
+def test_menu_above_relaunches(env, ghost):
+    p = Pane(menu_above=True, ghost=ghost)
+    env.setup(p)
+    assert env.run() == 0
+    if ghost:
+        assert "exited" in p.events and not any(e.startswith("enter:") for e in p.events)
+    else:
+        assert p.events == ["enter:/restart"]
+
+
+def test_menu_above_after_an_earlier_restart_waits_for_the_new_one(env, capsys):
+    p = Pane(menu_above=True)
+    p.hist = ["❯ /restart", "  ⎿ " + NB + "Session resumed", "  a line the menu covers"]
+    p.enter = lambda: setattr(p, "box", "")         # Enter closes the menu, nothing restarts
+    env.setup(p)
+    assert env.run() == 1
+    assert "no 'Session resumed'" in capsys.readouterr().out
 
 
 def test_update_pending_description_is_builtin():

@@ -249,28 +249,48 @@ def composer(text):
 
 
 def below_box(text):
-    """The lines under the input box: the slash menu, or the bos/status lines."""
+    """The lines under the input box: the bos/status lines, or an older claude's slash menu."""
     lines = _lines(text)
     rules = [i for i, l in enumerate(lines) if RULE_RE.match(l)]
     return lines[rules[-1] + 1:] if rules else []
 
 
-def history(text):
-    """The lines above the input box, trailing blanks dropped."""
+def split_above(text):
+    """(conversation lines, slash-menu lines) above the input box. Newer claudes draw the
+    menu right on top of the box, over the conversation; it is there only while the box
+    holds a slash command."""
     lines = _lines(text)
     rules = [i for i, l in enumerate(lines) if RULE_RE.match(l)]
-    if len(rules) >= 2 and composer(text) is not None:
-        lines = lines[:rules[-2]]
+    box = composer(text)
+    if box is None:
+        return lines, []
+    lines = lines[:rules[-2]]
+    start = len(lines)
+    if box.startswith("/"):
+        for i in range(len(lines) - 1, -1, -1):
+            if MENU_ROW_RE.match(lines[i]):
+                start = i
+            elif not (lines[i].startswith("    ") and lines[i].strip()):
+                break
+    return lines[:start], lines[start:]
+
+
+def history(text):
+    """The conversation above the input box, without the slash menu and trailing blanks."""
+    lines, _ = split_above(text)
     while lines and not lines[-1].strip():
         lines.pop()
     return lines
 
 
 def menu_rows(text):
-    """[(highlighted, name, description)] of the slash menu under the box. A narrow pane
-    wraps a description onto indented lines (joined here) and cuts long names with `…`."""
+    """[(highlighted, name, description)] of the slash menu, under the box or on top of it.
+    A narrow pane wraps a description onto indented lines (joined here) and cuts long names
+    with `…`."""
+    below = below_box(text)
+    drawn = below if any(MENU_ROW_RE.match(l) for l in below) else split_above(text)[1]
     rows = []
-    for l in below_box(text):
+    for l in drawn:
         m = MENU_ROW_RE.match(l)
         if m:
             rows.append([m.group(1).startswith("❯"), m.group(2), m.group(3).strip()])
@@ -280,10 +300,10 @@ def menu_rows(text):
 
 
 def menu_top(text):
-    for hl, name, desc in menu_rows(text):
-        if hl:
-            return name, desc
-    return None, None
+    """The highlighted row; (None, None) when there is none, or more than one (a menu
+    quoted in the conversation right above the real one)."""
+    top = [(name, desc) for hl, name, desc in menu_rows(text) if hl]
+    return top[0] if len(top) == 1 else (None, None)
 
 
 def is_builtin(name, desc):
@@ -434,9 +454,9 @@ def answer_question(t, choice):
 
 # ---------------------------------------------------------------- one pane
 
-def via_builtin(t, args):
-    """Enter on a highlighted built-in /restart; wait for it to come back."""
-    before = history(full_screen(t))
+def via_builtin(t, args, before):
+    """Enter on a highlighted built-in /restart; wait for it to come back. `before` is the
+    history read before /restart was typed: the open menu covers its last lines."""
     type_into(t, ENTER)
 
     def back():
@@ -568,12 +588,13 @@ def relaunch(t, args):
     if args.hard:
         how = via_exit(t, args)
     else:
+        before = history(full_screen(t))
         type_into(t, "/restart")
         time.sleep(1.2)
         text = screen(t)
         name, desc = menu_top(text)
         if composer(text) == "/restart" and is_builtin(name, desc):
-            how = via_builtin(t, args)
+            how = via_builtin(t, args, before)
         else:
             clear_input(t, "/restart")
             print("    highlighted menu row is %s %r, not the built-in — exit + resume"
