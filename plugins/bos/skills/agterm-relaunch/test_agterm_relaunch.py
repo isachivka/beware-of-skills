@@ -404,6 +404,18 @@ def test_menu_text_in_the_conversation_is_not_the_menu():
     assert mod.menu_top(text) == (None, None)
 
 
+# a renamed session has its name (and sometimes the effort) in the top rule of the box
+@pytest.mark.parametrize("title", ["Flows engine", "● high · /effort  Factum"])
+def test_titled_rule_is_the_top_of_the_box(title):
+    top = "─" * 60 + " " + title + " ─"
+    def box(s):
+        return "⏺ hi\n\n%s\n❯%s%s\n%s\n  x ➜ proj (main)\n" % (top, NB, s, RULE)
+    assert mod.composer(box("")) == ""
+    assert mod.composer(box("a draft")) == "a draft"
+    assert mod.history(box("")) == ["⏺ hi"]
+    assert mod.is_builtin(*mod.menu_top(REAL_MENU_ABOVE.replace(RULE, top, 1)))
+
+
 @pytest.mark.parametrize("ghost", [False, True])
 def test_menu_above_relaunches(env, ghost):
     p = Pane(menu_above=True, ghost=ghost)
