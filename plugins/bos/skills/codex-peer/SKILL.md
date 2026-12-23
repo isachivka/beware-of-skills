@@ -48,7 +48,8 @@ Check with `mailbox ls | grep "$P-"`.
 
 The mailbox delivers only to a Codex on the shared daemon (`codex app-server daemon`, kept up by the
 LaunchAgent `local.codex-daemon`; `mailbox doctor` shows its state). A plain
-`codex --dangerously-bypass-approvals-and-sandbox` joins it; any `-c` flag keeps it off.
+`codex --dangerously-bypass-approvals-and-sandbox` joins it; any `-c` flag keeps it off
+unless `--remote=unix://` is given too.
 
 ```bash
 agtermctl session split visibility on --target "$AGTERM_SESSION_ID"

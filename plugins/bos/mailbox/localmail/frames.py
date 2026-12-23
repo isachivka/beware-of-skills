@@ -9,7 +9,7 @@ NOTICE_SENDER = "mailbox"
 NO_STREAM = "{name} has no message stream open; send again in a moment"
 HOOKED_REFUSAL = (
     "{name} is a Codex running its own server in its terminal; messages cannot reach it. "
-    "Start it on the shared daemon (no -c flags) to receive."
+    "Start it on the shared daemon (no -c flags, or with --remote=unix://) to receive."
 )
 
 _MESSAGE = (

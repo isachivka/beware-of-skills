@@ -62,8 +62,9 @@ A message arrives as `Message from <sender> via mailbox:` and a reply as
 ## Codex receives only on the shared daemon
 
 Codex gets messages only when it runs on `codex app-server daemon` (LaunchAgent `local.codex-daemon`):
-start it as `codex --dangerously-bypass-approvals-and-sandbox` with no `-c` flags. A Codex started with
-`-c` or `--no-daemon` (for instance a `codex` alias that adds `-c`) cannot receive. After
+start it as `codex --dangerously-bypass-approvals-and-sandbox` with no `-c` flags, or add
+`--remote=unix://` to keep the flags and stay on the daemon (TUI only: `exec`, `mcp` and the like refuse it).
+A Codex started with `-c` alone or `--no-daemon` (for instance a `codex` alias that adds `-c`) cannot receive. After
 `mailbox setup codex` (hooks) it shows as `codex-hooked` and can send; without that setup it is not listed
 at all.
 

@@ -416,7 +416,8 @@ class Run(object):
         cwd = self.folder("%s-%s" % (label, self.tag))
         argv = [self.codex, "--dangerously-bypass-approvals-and-sandbox"]
         if hooked:
-            argv += ["-c", "mailbox_selftest=true"]  # any -c: Codex runs its own server in the terminal
+            # any -c: Codex runs its own server in the terminal. A real key: Codex 0.180 exits on an unknown one
+            argv += ["-c", 'shell_environment_policy.set.MAILBOX_SELFTEST="1"']
         if split_of is None:
             aid = self.ag.new_session("st-" + label, cwd, self.login_cmd(argv))
             p = Pane(label, "codex-hooked" if hooked else "codex", aid, cwd)
