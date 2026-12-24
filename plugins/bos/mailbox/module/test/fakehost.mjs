@@ -161,6 +161,7 @@ export class FakeHost {
     this.sessionId = sessionId
     this.cwd = cwd
     this.stateDir = '/home/me/.local/state/mailbox'
+    this.place = '4242 '
     this.transcript = '/home/me/.claude/projects/w/S1.jsonl'
     this.files = new Map()
     this.files.set(`${root}/mailbox/VERSION`, readFileSync(VERSION_FILE, 'utf8'))
@@ -291,6 +292,9 @@ export class FakeHost {
       process: {
         run: async (argv, init) => {
           host.runs.push({ argv, init })
+          if (argv[0] === '/bin/sh' && argv[2].includes('AGTERM_PANE_ID')) {
+            return { exitCode: 0, stdout: host.place, stderr: '' }
+          }
           if (argv[0] === '/bin/sh') return { exitCode: 0, stdout: host.stateDir, stderr: '' }
           if (argv[1] === 'daemon' && argv[2] === '--detach') {
             host.onDetach()

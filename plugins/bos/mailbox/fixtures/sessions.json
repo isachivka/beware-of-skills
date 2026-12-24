@@ -19,6 +19,7 @@
               "role": "reviewer"
             },
             "title": null,
+            "given": null,
             "activity": "idle",
             "live": true
           }

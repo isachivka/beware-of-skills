@@ -106,7 +106,13 @@ def run(event: Optional[str], stdin=None, state_dir=None, budget: float = BUDGET
     cwd = payload.get("cwd")
     if not isinstance(cwd, str) or not cwd:
         cwd = os.getcwd()
-    body = {"event": event, "thread_id": tid, "cwd": cwd, "pid": find_codex_pid(deadline=deadline - 0.5)}
+    body = {
+        "event": event,
+        "thread_id": tid,
+        "cwd": cwd,
+        "pid": find_codex_pid(deadline=deadline - 0.5),
+        "pane_id": os.environ.get("AGTERM_PANE_ID") or None,
+    }
 
     def post():
         left = max(0.1, deadline - time.monotonic())

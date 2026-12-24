@@ -203,6 +203,8 @@ class McpService(object):
                 bits.append("(this session)")
             if s.get("cwd"):
                 bits.append(s["cwd"])
+            if s.get("given"):
+                bits.append("also: %s" % s["given"])
             if s.get("title"):
                 bits.append("title: %s" % s["title"])
             if s.get("tags"):
@@ -241,9 +243,12 @@ class McpService(object):
         if not isinstance(name, str) or not name:
             raise ToolFail("name must be a non-empty string")
         try:
-            return "named %s" % self.srv.registry.rename(me.id, name).name
+            s = self.srv.registry.rename(me.id, name)
         except RegistryError as e:
             raise ToolFail(str(e))
+        if s.given:
+            return "shown as %s (its agterm tab names it); %s reaches it too" % (s.name, s.given)
+        return "named %s" % s.name
 
     def _tool_tag(self, me, args) -> str:
         tags = args.get("tags")

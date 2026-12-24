@@ -52,6 +52,10 @@ class Session:
     ended_at: Optional[float] = None
     activity: str = "idle"
     pid: Optional[int] = None
+    pane: Optional[str] = None  # agterm pane id
+    nested: bool = False  # started from inside another agent
+    tab: bool = False  # named by its agterm tab
+    given: Optional[str] = None  # the name set by hand while the tab's name is shown
 
 
 def default_git_branch(cwd: str) -> Optional[str]:
@@ -110,6 +114,8 @@ class Registry:
             "aliases": list(s.aliases),
             "explicit": s.explicit,
             "tags": dict(s.tags),
+            "tab": s.tab,
+            "given": s.given,
         }
         self._write()
 
@@ -169,6 +175,7 @@ class Registry:
             branch = self._git_branch(cwd)
             saved = self._saved.get(id)
             explicit, aliases, tags = False, [], {}
+            tab, given = False, None
             name = None
             if saved:
                 tags = dict(saved.get("tags", {}))
@@ -177,6 +184,8 @@ class Registry:
                     name = sn
                     explicit = bool(saved.get("explicit"))
                     aliases = [a for a in saved.get("aliases", []) if not self._held_by_other(a, id)]
+                    tab = bool(saved.get("tab"))
+                    given = saved.get("given") if saved.get("given") in aliases else None
             if name is None:
                 name = self._free_name(_names.provisional_name(cwd, branch), id)
             taken = set(x.short for x in self._sessions.values())
@@ -193,6 +202,8 @@ class Registry:
                 load_id=load_id,
                 last_seen=now,
                 pid=pid,
+                tab=tab,
+                given=given,
             )
             self._sessions[id] = s
             if title is not None:
@@ -243,7 +254,7 @@ class Registry:
 
     def _apply_title(self, s: Session, title: str, keep_old: bool = True) -> None:
         s.title = title
-        if s.explicit:
+        if s.explicit or s.tab:
             return
         new = _names.slug(title)
         if not new or new == s.name:
@@ -253,8 +264,69 @@ class Registry:
         new = self._free_name(new, s.id)
         if keep_old:
             s.aliases.append(s.name)
-        del s.aliases[: max(0, len(s.aliases) - MAX_ALIASES)]
+        self._trim_aliases(s)
         s.name = new
+
+    @staticmethod
+    def _trim_aliases(s: Session) -> None:
+        while len(s.aliases) > MAX_ALIASES:
+            s.aliases.remove(next(a for a in s.aliases if a != s.given))
+
+    # ---- agterm tabs ---------------------------------------------------
+
+    def place(self, id: str, pane: Optional[str], nested: bool) -> None:
+        with self._lock:
+            s = self._get(id)
+            s.pane, s.nested = pane, nested
+
+    def _yield_name(self, name: str, sid: str) -> None:
+        """A tab's name moves on from the sessions that ended under it."""
+        for o in self._sessions.values():
+            if o.id == sid or not o.ended or (o.name != name and name not in o.aliases):
+                continue
+            o.aliases = [a for a in o.aliases if a != name]
+            if o.name == name:
+                o.name = o.id
+            if o.given == name:
+                o.given = None
+            o.explicit = o.explicit and o.given is not None
+            self._persist(o)
+
+    def apply_tab(self, id: str, base: Optional[str]) -> bool:
+        """Name a session after its agterm tab; None gives it back the name it has without one. Whether the
+        name changed."""
+        with self._lock:
+            s = self._get(id)
+            old = s.name
+            if base is None:
+                if not s.tab:
+                    return False
+                s.tab = False
+                if s.given is not None:
+                    s.aliases.remove(s.given)
+                    s.aliases.append(s.name)
+                    s.name, s.given = s.given, None
+                elif s.title is not None:
+                    self._apply_title(s, s.title)
+                self._persist(s)
+                return s.name != old
+            self._yield_name(base, id)
+            want = self._free_name(base, id)
+            if s.tab and want == s.name:
+                return False
+            if s.explicit and not s.tab and want != s.name:
+                s.given = s.name
+            s.tab = True
+            if want != s.name:
+                if want in s.aliases:
+                    s.aliases.remove(want)
+                if s.given == want:
+                    s.given = None
+                s.aliases.append(s.name)
+                self._trim_aliases(s)
+                s.name = want
+            self._persist(s)
+            return s.name != old
 
     def set_title(self, id: str, title: str) -> None:
         with self._lock:
@@ -274,7 +346,13 @@ class Registry:
                 )
             if new in s.aliases:
                 s.aliases.remove(new)
-            s.name = new
+            if s.tab:  # the tab's name stays the one shown
+                s.given = new if new != s.name else None
+                if s.given:
+                    s.aliases.append(new)
+                    self._trim_aliases(s)
+            else:
+                s.name = new
             s.explicit = True
             self._persist(s)
             return s

@@ -95,6 +95,18 @@ test('session.start registers with the guarded request and shows the name', asyn
   assert.ok(host.registeredTools.every((t) => t.isDeferred === false))
 })
 
+test('register sends the agterm pane and the pid; null pane outside agterm', async () => {
+  const outside = await started()
+  assert.equal(outside.server.of('/m/register')[0].body.pane_id, null)
+  assert.equal(outside.server.of('/m/register')[0].body.pid, 4242)
+  const host = new FakeHost()
+  host.place = '4242 P-1'
+  register(host.on)
+  await host.emit('session.start', { cwd: host.cwd, surface: 'terminal', isInteractive: true }, (e) => ({ cwd: e.cwd }))
+  await settle()
+  assert.equal(host.server.of('/m/register')[0].body.pane_id, 'P-1')
+})
+
 test('register sends module_version read from the plugin VERSION file', async () => {
   const host = await started()
   const [reg] = host.server.of('/m/register')

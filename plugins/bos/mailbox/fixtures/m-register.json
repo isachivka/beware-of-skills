@@ -11,6 +11,8 @@
         "module_version": "0.1.0",
         "protocol": 1,
         "load_id": "load-a1",
+        "pane_id": null,
+        "pid": 999999,
         "title": "alpha"
       },
       "status": 200,

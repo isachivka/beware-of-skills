@@ -43,6 +43,35 @@ class RegistryTest(unittest.TestCase):
     def test_default_git_branch_failure_is_none(self):
         self.assertIsNone(registry.default_git_branch("/definitely/not/here"))
 
+    def test_tab_wins_over_a_hand_set_name_and_gives_it_back(self):
+        self.reg1("id1")
+        self.reg.rename("id1", "peer-x")
+        self.assertTrue(self.reg.apply_tab("id1", "esp"))
+        self.assertFalse(self.reg.apply_tab("id1", "esp"))
+        s = self.reg.get("id1")
+        self.assertEqual((s.name, s.given, self.reg.resolve("peer-x").id), ("esp", "peer-x", "id1"))
+        self.reg.set_title("id1", "Another title")
+        self.assertEqual(s.name, "esp")
+        self.reg = self.make()
+        s = self.reg1("id1")
+        self.assertEqual((s.name, s.given), ("esp", "peer-x"))
+        self.reg.apply_tab("id1", None)
+        self.assertEqual((s.name, s.given, self.reg.resolve("esp").id), ("peer-x", None, "id1"))
+
+    def test_hand_set_alias_outlives_many_tab_renames(self):
+        self.reg1("id1")
+        self.reg.rename("id1", "peer-x")
+        for i in range(40):
+            self.reg.apply_tab("id1", "tab%d" % i)
+        s = self.reg.get("id1")
+        self.assertEqual((len(s.aliases), self.reg.resolve("peer-x").id), (registry.MAX_ALIASES, "id1"))
+
+    def test_tab_name_is_not_taken_from_a_session_still_there(self):
+        self.reg1("id1", cwd="/w/esp")
+        self.reg1("id2")
+        self.reg.apply_tab("id2", "esp")
+        self.assertEqual((self.reg.get("id1").name, self.reg.get("id2").name), ("esp", "esp-2"))
+
     def test_collisions_get_suffix(self):
         names_ = [self.reg1("id%d" % i).name for i in range(3)]
         self.assertEqual(names_, ["proj", "proj-2", "proj-3"])
