@@ -473,10 +473,10 @@ class DoctorTests(unittest.TestCase):
 
     def test_version_mismatch_and_codex_not_followed(self):
         checks = self.doctor(status={"version": "0.0.9", "codex": {"socket": "/s", "connected": False, "followed": 0}},
-                             plugin_version="0.2.0")
+                             plugin_version="9.0.0")
         self.assertFalse(checks["version"].ok)
         self.assertIn("0.0.9", checks["version"].detail)
-        self.assertIn("0.2.0", checks["version"].detail)
+        self.assertIn("9.0.0", checks["version"].detail)
         self.assertFalse(checks["codex daemon"].ok)
 
     def test_wrapper_not_on_path(self):
@@ -537,7 +537,7 @@ class ReexecTests(unittest.TestCase):
     def test_newer_module_reexecs_and_queued_message_is_delivered(self):
         home = temp_home(self)
         sd = home / "s"
-        new = self.newer_copy(home, "0.2.0")
+        new = self.newer_copy(home, "9.0.0")
         w = setup.install_wrapper(home / ".local" / "bin")
         env = dict(os.environ, HOME=str(home), MAILBOX_HOME=str(sd), MAILBOX_ROOT=str(new),
                    CODEX_CONTROL_SOCKET=str(home / "no-codex.sock"))
@@ -563,13 +563,13 @@ class ReexecTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: reader.messages(), timeout=5))
         mid = reader.messages()[0]["id"]  # handed out, never reported: still the session's to deliver
 
-        code, r = register(st["port"], "0.2.0")
+        code, r = register(st["port"], "9.0.0")
         self.assertEqual(code, 200, r)
-        new_st = wait_for(lambda: (client.ping(sd) or {}).get("version") == "0.2.0" and client.ping(sd), timeout=15)
+        new_st = wait_for(lambda: (client.ping(sd) or {}).get("version") == "9.0.0" and client.ping(sd), timeout=15)
         self.assertTrue(new_st, p.stderr.read1(4096) if p.poll() is not None else "server did not come back")
         self.assertEqual(new_st["pid"], p.pid)  # the same process, exec'd
         self.assertIsNone(p.poll())
-        self.assertEqual(register(new_st["port"], "0.2.0")[0], 200)  # no second re-exec for the same version
+        self.assertEqual(register(new_st["port"], "9.0.0")[0], 200)  # no second re-exec for the same version
         again = helpers.StreamReader(client.stream("A", "L1", state_dir=sd))
         self.assertTrue(wait_for(lambda: again.messages(), timeout=5))
         self.assertEqual(again.messages()[0]["id"], mid)
@@ -583,7 +583,7 @@ class ReexecTests(unittest.TestCase):
         daemon.lock and leave the old version running. The lock is now held across the exec."""
         home = temp_home(self)
         sd = home / "s"
-        new = self.newer_copy(home, "0.2.0")
+        new = self.newer_copy(home, "9.0.0")
         w = setup.install_wrapper(home / ".local" / "bin")
         slow = home / "slow-reexec"
         slow.write_text("#!/bin/sh\nsleep 1.5\nexec %s daemon\n" % w)
@@ -599,7 +599,7 @@ class ReexecTests(unittest.TestCase):
         st = wait_for(lambda: client.ping(sd), timeout=10)
         token = (sd / "token").read_text().strip()
         body = {"session_id": "A", "harness": "claude-code", "cwd": "/w/alpha", "load_id": "L1", "protocol": 1,
-                "module_version": "0.2.0"}
+                "module_version": "9.0.0"}
         self.assertEqual(tcp(st["port"], token, "POST", "/m/register", body)[0], 200)
         self.assertTrue(wait_for(lambda: client.ping(sd, timeout=0.2) is None, timeout=5))  # in the gap
         rival = subprocess.Popen(
@@ -611,7 +611,7 @@ class ReexecTests(unittest.TestCase):
         self.assertEqual(rival.wait(15), 0)  # it waited for the lock, then found the re-exec'd server
         self.assertIn(b"already running", rival.stderr.read())
         now = client.ping(sd)
-        self.assertEqual((now["version"], now["pid"]), ("0.2.0", p.pid))
+        self.assertEqual((now["version"], now["pid"]), ("9.0.0", p.pid))
 
     def test_reexec_that_does_not_reach_the_version_does_not_loop(self):
         home = temp_home(self)

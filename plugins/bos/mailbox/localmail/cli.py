@@ -48,11 +48,11 @@ def cmd_ls(ns, out) -> int:
     client.ensure_running(ns.state_dir)
     sessions = client.call("GET", "/sessions", state_dir=ns.state_dir)["sessions"]
     sessions = [s for s in sessions if all(s.get("tags", {}).get(k) == v for k, v in want.items())]
-    rows = [["NAME", "HARNESS", "ACTIVITY"] + (["FOLDER", "TITLE", "TAGS"] if ns.long else [])]
+    rows = [["NAME", "HARNESS", "ACTIVITY"] + (["FOLDER", "TITLE", "TAGS", "ALSO"] if ns.long else [])]
     for s in sessions:
         row = [s["name"], s["harness"], s["activity"] if s.get("live", True) else "offline"]
         if ns.long:
-            row += [s.get("cwd") or "", s.get("title") or "", _fmt_tags(s.get("tags", {}))]
+            row += [s.get("cwd") or "", s.get("title") or "", _fmt_tags(s.get("tags", {})), s.get("given") or ""]
         rows.append(row)
     out.write(_table(rows) + "\n")
     return 0
@@ -73,7 +73,10 @@ def cmd_send(ns, out) -> int:
 def cmd_name(ns, out) -> int:
     client.ensure_running(ns.state_dir)
     r = client.call("POST", "/name", {"ref": ns.ref, "name": ns.new}, state_dir=ns.state_dir)
-    out.write("named %s\n" % r["name"])
+    if r.get("also"):
+        out.write("shown as %s (its agterm tab names it); %s reaches it too\n" % (r["name"], r["also"]))
+    else:
+        out.write("named %s\n" % r["name"])
     return 0
 
 

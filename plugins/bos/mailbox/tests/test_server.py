@@ -718,7 +718,7 @@ class CliTests(unittest.TestCase):
         self.assertIn(name, out)
         self.assertIn("idle", out)
         rc, out, _ = self.mb("ls", "-l")
-        self.assertEqual(out.splitlines()[0].split(), ["NAME", "HARNESS", "ACTIVITY", "FOLDER", "TITLE", "TAGS"])
+        self.assertEqual(out.splitlines()[0].split(), ["NAME", "HARNESS", "ACTIVITY", "FOLDER", "TITLE", "TAGS", "ALSO"])
         self.assertIn("T1", out)
         self.assertIn("/tmp/a", out)
 

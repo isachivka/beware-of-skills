@@ -272,6 +272,20 @@ function createMailbox($) {
     return moduleVersion
   }
 
+  let place // the agterm pane this process runs in; undefined: not read yet
+  async function readPlace() {
+    if (place === undefined) {
+      try {
+        const r = await $.process.run(['/bin/sh', '-c', 'printf "%s %s" "$PPID" "$AGTERM_PANE_ID"'])
+        const [pid, pane] = r.stdout.trim().split(' ')
+        place = { pane_id: pane || null, pid: Number(pid) || null }
+      } catch {
+        return {} // not known: the server leaves the name alone
+      }
+    }
+    return place
+  }
+
   async function registerOnce() {
     const body = {
       session_id: sid,
@@ -279,6 +293,7 @@ function createMailbox($) {
       cwd: await $.session.cwd(),
       protocol,
       load_id: loadId,
+      ...(await readPlace()),
     }
     const version = await readModuleVersion()
     if (version) body.module_version = version
@@ -644,6 +659,7 @@ function createMailbox($) {
         const bits = [s.name, s.harness, s.live === false ? 'offline' : s.activity]
         if (s.id === sid) bits.push('(this session)')
         if (s.cwd) bits.push(s.cwd)
+        if (s.given) bits.push(`also: ${s.given}`)
         if (s.title) bits.push(`title: ${s.title}`)
         const tags = Object.entries(s.tags || {}).map(([k, v]) => `${k}=${v}`)
         if (tags.length) bits.push(`tags: ${tags.join(',')}`)
@@ -667,6 +683,9 @@ function createMailbox($) {
       const r = await post('/m/name', body)
       if (r.status !== 200) return failure(r)
       if (!e.ref || e.ref === sid || e.ref === name) follow(r.data.name)
+      if (r.data.also) {
+        return { result: `shown as ${r.data.name} (its agterm tab names it); ${r.data.also} reaches it too` }
+      }
       return { result: `named ${r.data.name}` }
     }
     if (short === 'mailbox_tag') {

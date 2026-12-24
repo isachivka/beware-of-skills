@@ -379,7 +379,8 @@ class Run(object):
         return argv
 
     def env_prefix(self) -> List[str]:
-        return ["env", "MAILBOX_HOME=%s" % self.sd] if self.dev else []
+        # no pane id: the scenarios check hand-set and title names, which a tab's name would hide
+        return ["env", "-u", "AGTERM_PANE_ID"] + (["MAILBOX_HOME=%s" % self.sd] if self.dev else [])
 
     def login_cmd(self, argv: List[str]) -> str:
         # the GUI PATH is minimal: run through a login shell, then exec the harness
@@ -419,7 +420,7 @@ class Run(object):
             # any -c: Codex runs its own server in the terminal. A real key: Codex 0.180 exits on an unknown one
             argv += ["-c", 'shell_environment_policy.set.MAILBOX_SELFTEST="1"']
         if split_of is None:
-            aid = self.ag.new_session("st-" + label, cwd, self.login_cmd(argv))
+            aid = self.ag.new_session("st-" + label, cwd, self.login_cmd(["env", "-u", "AGTERM_PANE_ID"] + argv))
             p = Pane(label, "codex-hooked" if hooked else "codex", aid, cwd)
         else:
             self.ag.split(split_of.agterm_id)

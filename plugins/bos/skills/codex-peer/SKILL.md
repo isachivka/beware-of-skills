@@ -30,7 +30,8 @@ P=peer-$(printf %s "$AGTERM_SESSION_ID" | cut -c1-8 | tr A-Z a-z)   # e.g. peer-
   (or `mailbox name <current name> "$P-claude"`);
 - the Codex session is `$P-codex`: Codex names itself when you start it (below).
 
-Check with `mailbox ls | grep "$P-"`.
+Inside a named tab `mailbox ls` shows the tab's name instead, and messages come from that name; `$P-…` still
+reaches the session and stands in the ALSO column. Check with `mailbox ls -l | grep "$P-"`.
 
 ## Is the Codex there and reachable?
 
@@ -72,7 +73,7 @@ and answer; you do not edit files, commit or run anything that changes state. No
 sleep 1; agtermctl session type --target "$AGTERM_SESSION_ID" --pane right $'\r'
 ```
 
-Wait until `mailbox ls` lists `$P-codex`.
+Wait until `mailbox ls -l` lists `$P-codex`.
 
 ## Talk
 

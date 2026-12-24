@@ -14,14 +14,16 @@ import time
 import traceback
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import MIN_PROTOCOL, PROTOCOL, VERSION, client, codex, frames, guard, mcp, newer, paths
+from . import MIN_PROTOCOL, PROTOCOL, VERSION, agterm, client, codex, frames, guard, mcp, newer, paths
 from .messages import Message, MessageStore, Party, SendError
 from .registry import NameRefused, NotFound, Registry, RegistryError, Session
 
 PING_INTERVAL = 10.0
 TICK_INTERVAL = 10.0
+TABS_INTERVAL = 10.0
+TABS_MIN_GAP = 1.0  # sessions registering together share one look at agterm
 LOCK_WAIT = 5.0
 DETACH_WAIT = 10.0
 MAX_BODY = 1 << 20
@@ -259,6 +261,13 @@ def _int(body: dict, key: str) -> int:
     return v
 
 
+def _pid(body: dict) -> Optional[int]:
+    pid = body.get("pid")
+    if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0):
+        raise HttpError(400, "pid must be a positive integer or null")
+    return pid
+
+
 def _tags(body: dict) -> Dict[str, str]:
     t = body.get("tags")
     if not isinstance(t, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in t.items()):
@@ -292,6 +301,8 @@ class Server(object):
         codex_opts: Optional[dict] = None,
         reexec: Optional[List[str]] = None,
         takeover: bool = False,
+        tabs: Optional[Callable[[], List[agterm.Pane]]] = None,
+        tabs_interval: float = TABS_INTERVAL,
     ):
         self.dir = Path(state_dir)
         self._log_to_file = log
@@ -320,6 +331,10 @@ class Server(object):
         self._streams: Dict[str, "_StreamSlot"] = {}
         self._seq: Dict[str, Tuple[str, int]] = {}
         self._last_tick = 0.0
+        self._read_tabs = tabs  # None: ask the agterm on this machine, if there is one
+        self.tabs_interval = tabs_interval
+        self._tabs_wake = threading.Event()
+        self._tabs_error: Optional[str] = None
         self._lock_fd: Optional[int] = None
         self._tcp = None
         self._unix = None
@@ -390,7 +405,7 @@ class Server(object):
             raise
         self._started = True
         serve = [lambda srv=srv: srv.serve_forever(poll_interval=0.1) for srv in (self._tcp, self._unix)]
-        for target in serve + [self._tick_loop, self.adapter.run]:
+        for target in serve + [self._tick_loop, self._tabs_loop, self.adapter.run]:
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
@@ -486,6 +501,7 @@ class Server(object):
                 return
             self.log("stopping")
             self._stopping.set()
+            self._tabs_wake.set()
             self.adapter.stop()
             for s in (self._tcp, self._unix):
                 s.shutdown()
@@ -529,6 +545,62 @@ class Server(object):
                     self._ended(sid, OFFLINE, "offline")
                 else:
                     self._ended(sid)
+
+    # ---- agterm tabs -------------------------------------------------
+
+    def _tabs_loop(self) -> None:
+        while not self._stopping.is_set():
+            self._tabs_wake.wait(self.tabs_interval)
+            self._tabs_wake.clear()
+            if self._stopping.is_set():
+                return
+            try:
+                self.sync_tabs()
+            except Exception:
+                self.log("agterm names failed:\n%s", traceback.format_exc())
+            self._stopping.wait(min(TABS_MIN_GAP, self.tabs_interval))
+
+    def sync_tabs(self) -> None:
+        """Name the live sessions after their agterm tabs. While agterm does not answer, names stay."""
+        live = self.registry.live()
+        if not live:
+            return
+        read = self._read_tabs
+        if read is None:
+            ctl = agterm.find_ctl()
+            if ctl is None:
+                return
+            read = lambda: agterm.read(ctl)  # noqa: E731
+        try:
+            panes = read()
+        except agterm.AgtermError as e:
+            if self._tabs_error is None:
+                self.log("agterm does not answer, names stay: %s", e)
+            self._tabs_error = str(e)
+            return
+        self._tabs_error = None
+        for sid, base in agterm.plan(panes, live).items():
+            try:
+                if self.registry.apply_tab(sid, base):
+                    self.log("session %s is now %s", sid, self.registry.name_of(sid))
+            except NotFound:
+                pass  # pruned meanwhile
+
+    def _place(self, sid: str, b: dict, pid: Optional[int]) -> None:
+        """Note the agterm pane a registration came from. No pane_id key: an older module, nothing known."""
+        if "pane_id" not in b:
+            return
+        pane = _str(b, "pane_id", required=False)
+        s = self.registry.get(sid)
+        if s is None:
+            return
+        if pane is None:
+            self.registry.place(sid, None, False)
+            self.registry.apply_tab(sid, None)
+        elif s.pane != pane:
+            nested = pid is not None and agterm.is_nested(pid, agterm.ps_table())
+            self.registry.place(sid, pane, nested)
+            self._tabs_wake.set()
 
     def _ended(self, sid: str, reason: str = ENDED, why: Optional[str] = None) -> None:
         self.store.drop_for(sid, reason)
@@ -579,6 +651,7 @@ class Server(object):
             "branch": s.branch,
             "tags": dict(s.tags),
             "title": s.title,
+            "given": s.given,
             "activity": s.activity,
             "live": self.registry.is_live(s),
         }
@@ -652,6 +725,7 @@ class Server(object):
         if harness != "claude-code":
             raise HttpError(400, "harness must be claude-code on this route")
         title = _str(b, "title", required=False)
+        pid = _pid(b)
         proto = _int(b, "protocol")
         if proto > PROTOCOL:
             raise HttpError(
@@ -675,6 +749,7 @@ class Server(object):
                     self.log("message %s to %s refused: %s", m.id, sid, RELOADED)
             s = _registry_call(self.registry.register, sid, harness, cwd, load, title)
             self._seq[sid] = (load, 0)
+        self._place(sid, b, pid)
         self.log("registered %s as %s (load %s)", sid, s.name, load)
         return {"name": s.name, "mailbox_bin": MAILBOX_BIN, "protocol": proto, "server_version": VERSION}
 
@@ -723,8 +798,7 @@ class Server(object):
     def _m_name(self, b, q):
         s = self._module_session(b)
         ref = _str(b, "ref", required=False) or s.id
-        r = _registry_call(self.registry.rename, ref, _str(b, "name"))
-        return {"name": r.name}
+        return self._renamed(_registry_call(self.registry.rename, ref, _str(b, "name")))
 
     def _m_tag(self, b, q):
         s = self._module_session(b)
@@ -772,8 +846,11 @@ class Server(object):
         return self._do_send(Party(None, "mailbox", "cli"), b, "message")
 
     def _name(self, b, q):
-        r = _registry_call(self.registry.rename, _str(b, "ref"), _str(b, "name"))
-        return {"name": r.name}
+        return self._renamed(_registry_call(self.registry.rename, _str(b, "ref"), _str(b, "name")))
+
+    @staticmethod
+    def _renamed(s: Session) -> dict:
+        return {"name": s.name, "also": s.given} if s.given else {"name": s.name}
 
     def _tag(self, b, q):
         r = _registry_call(self.registry.tag, _str(b, "ref"), _tags(b))
@@ -787,9 +864,7 @@ class Server(object):
             raise HttpError(400, "event must be one of %s" % ", ".join(HOOK_EVENTS))
         tid = _str(b, "thread_id")
         cwd = _str(b, "cwd")
-        pid = b.get("pid")
-        if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0):
-            raise HttpError(400, "pid must be a positive integer or null")
+        pid = _pid(b)
         s = self.registry.get(tid)
         if s is not None and s.harness == "codex" and (not s.ended or event != "SessionStart"):
             if not s.ended and event in HOOK_ACTIVITY:
@@ -804,6 +879,7 @@ class Server(object):
             return {"name": s.name, "harness": s.harness}
         s = _registry_call(self.registry.register, tid, "codex-hooked", cwd, None, None, pid)
         self.registry.set_activity(tid, HOOK_ACTIVITY[event])
+        self._place(tid, b, pid)
         self.log("codex hook %s: %s is %s (pid %s)", event, tid, s.name, pid)
         return {"name": s.name, "harness": s.harness}
 

@@ -32,9 +32,13 @@ act only on the calling thread. Also: `mailbox status`, `mailbox doctor`, `mailb
 
 ## Names
 
-A session has a name (one word, up to 64 characters) that others use in `send`. By default it follows
-the session title; set your own with the name tool when a peer must find you by a known name
-(`peer-<id>-claude`). A name containing `@`, `:`, `/` or whitespace, or one already taken, is refused. Take the exact names from `sessions` / `mailbox ls`, never guess them.
+A session has a name (one word, up to 64 characters) that others use in `send`. Inside agterm it is the name
+of its tab in the sidebar, and follows a rename within 10 s: the first agent of the left pane in the tab
+"Metrics check" is `metrics-check`, every other agent there gets its kind and pane added
+(`metrics-check-codex-right`, `metrics-check-claude-left`). Outside agterm, in a tab nobody named, and for a
+fresh Codex on the shared daemon (its pane is not known) the name follows the session title. Set your own with the name tool when
+a peer must find you by a known name (`peer-<id>-claude`): in a named tab the tab's name stays the one shown,
+yours reaches the session too (column ALSO of `mailbox ls -l`). A name containing `@`, `:`, `/` or whitespace, or one already taken, is refused. Take the exact names from `sessions` / `mailbox ls`, never guess them.
 
 ## Receiving and answering
 
