@@ -21,7 +21,6 @@ and Codex CLI.
 | [revdiff-ru](#revdiff-ru)         | Code review with everything but the code translated to Russian, line numbers intact         |
 | [decomment](#decomment)           | Strip the comments an agent left that just restate the code                                 |
 | [cleanup](#cleanup)               | Tidy up after yourself and close your own agterm session                                     |
-| [agterm-ask](#agterm-ask)         | Ask a decision as a rich HTML page in an agterm overlay instead of AskUserQuestion           |
 | [codex-proxy](#codex-proxy) (bosp) | An OpenAI-compatible localhost endpoint that runs on your ChatGPT/Codex subscription        |
 | [yt-dub](#yt-dub) (bosp)          | Yandex Russian voice-over for a YouTube video of any length, muxed in, optionally into Plex  |
 
@@ -41,8 +40,8 @@ This repo is a Claude Code plugin marketplace. The plugin you want is **bos**; a
 
 Skills then invoke as `/bos:<skill>`, e.g. `/bos:agent-pm`. `/plugin update` keeps them current.
 
-The plugin's `bin/` (`agterm-backup`, `agterm-fork`, `agterm-relaunch`, `agterm-archive`,
-`agterm-ask`) is on `PATH` inside a Claude Code session, so those commands run by name. The
+The plugin's `bin/` (`agterm-backup`, `agterm-fork`, `agterm-relaunch`, `agterm-archive`)
+is on `PATH` inside a Claude Code session, so those commands run by name. The
 `install` subcommands that add agterm palette entries write wrappers to `~/.local/bin`; a wrapper
 resolves the newest copy in the plugin cache at call time, so it survives `/plugin update`.
 
@@ -336,28 +335,6 @@ kept, which is where you correct its taste.
 
 **Triggers:** `/bos:decomment`, "remove the pointless comments", "the agent commented every
 line".
-
-### agterm-ask
-
-Replaces AskUserQuestion inside agterm. The agent writes an
-HTML fragment with one section per option (how it works, pros and cons, mermaid, charts, code,
-a comparison table). `agterm-ask body.html --title "…"` serves it on 127.0.0.1 and opens it in
-an overlay. The user picks an option, can add a comment, and the answer comes back as JSON on stdout:
-exit 0 with `{"choice": [...], "note": "..."}`, either from Answer or when the page is closed
-after picking (every change is saved as a draft), or exit 3 if it was closed with nothing picked. The page follows the terminal theme.
-Exit 2 means the overlay did not open and exit 4 that another overlay is already open on the
-session; either way the agent asks in plain chat. The page opens quietly with a desktop
-notification; `--follow` brings it up at once when the user is waiting on the question. Run it in
-the background: it blocks until the user answers.
-
-Inside agterm a PreToolUse hook (`plugins/bos/hooks/hooks.json`) denies AskUserQuestion and points
-the agent here; outside agterm it does nothing. To keep AskUserQuestion, set `"BOS_ASK_HOOK": "0"`
-under `env` in `~/.claude/settings.json`. A plain yes/no is still asked in chat.
-
-**Requires:** [agterm](https://github.com/umputun/agterm) (`agtermctl` on PATH), Python 3.
-
-**Triggers:** any real decision inside agterm (`AGTERM_ENABLED=1`), `/bos:agterm-ask`, "explain
-the options in a page".
 
 ### cleanup
 
