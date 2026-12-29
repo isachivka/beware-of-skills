@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -109,9 +110,52 @@ def main():
     check("hidden right half is still a pane",
           sorted(m._tree_panes(hidden)), [("P", "left"), ("P", "right")])
 
+    # --- a split agterm has not shown since its launch: the tree has no foreground -----
+    def unloaded():
+        return {"workspaces": [{"name": "W", "sessions": [{
+            "id": "p", "split": False, "foreground": ["claude"],
+            "surfaces": [{"kind": "left"}, {"kind": "right", "visible": False}]}]}]}
+    entries = [
+        {"sessionID": "P", "pane": "left", "observation": "running", "leaderPID": 1},
+        {"sessionID": "P", "pane": "right", "observation": "running", "leaderPID": 2},
+        {"sessionID": "P", "pane": "scratch", "observation": "running", "leaderPID": 3},
+        {"sessionID": "GONE", "pane": "left", "observation": "running", "leaderPID": 4},
+    ]
+    argv = {1: ["wrong"], 2: ["codex", "resume", "X"], 3: ["wrong"], 4: ["wrong"]}
+    tree = m.fill_unloaded(unloaded(), lambda: entries, argv.get)
+    check("unloaded split shows its live agent",
+          [(p[0], p[1], p[6]) for p in m.iter_agent_panes(tree)],
+          [("P", "left", "claude"), ("P", "right", "codex")])
+    check("restore sees it as running", m._tree_panes(tree)[("P", "right")]["foreground"],
+          ["codex", "resume", "X"])
+    dead = [dict(entries[1], observation="exited")]
+    check("a dead daemon is not a running agent",
+          m._tree_panes(m.fill_unloaded(unloaded(), lambda: dead, argv.get))
+          [("P", "right")]["foreground"], [])
+    check("no zmx answer leaves the tree alone",
+          m.fill_unloaded(unloaded(), lambda: None, argv.get), unloaded())
+    full = {"workspaces": [{"sessions": [{"id": "p", "foreground": ["-zsh"]}]}]}
+    check("nothing missing -> zmx is not asked",
+          m.fill_unloaded(full, lambda: 1 / 0, argv.get), full)
+
+    # --- the program in front of a daemon's shell --------------------------------------
+    names = {10: ["-zsh"], 11: ["codex"], 12: ["node"], 20: ["zsh", "-lc", "x"],
+             21: ["/a/b/claude", "--resume"]}
+    table = [(10, 10, 11), (11, 11, 11), (12, 11, 11), (20, 20, 20), (21, 20, 20)]
+    check("job in the foreground group", m.leader_foreground(10, table, names.get), ["codex"])
+    check("agent under a launcher shell shares its group",
+          m.leader_foreground(20, table, names.get), ["/a/b/claude", "--resume"])
+    check("leader gone", m.leader_foreground(99, table, names.get), [])
+    child = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        check("argv is read word for word", m.process_argv(child.pid), ["/bin/sleep", "30"])
+    finally:
+        child.kill()
+        child.wait()
+
     for f in failures:
         print("FAIL " + f)
-    total = 30
+    total = 39
     print("%d passed, %d failed" % (total - len(failures), len(failures)))
     return 1 if failures else 0
 

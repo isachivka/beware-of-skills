@@ -210,6 +210,10 @@ having for two things:
   clean quit + relaunch every agent is still running — every pane reports as skipped and
   there is nothing to do. After a reboot the agent panes are plain shells (the denylist)
   and `restore` fills them.
+- After such a relaunch agterm loads a hidden split only when it is shown, and until then
+  its tree reports nothing running there. Every command fills that gap from
+  `agtermctl zmx list` and the daemon's foreground process, so a live agent in a hidden
+  split counts as running and is never resumed twice.
 - Anything that re-enters an existing session (`--resume`/`-r` with its id, `--continue`,
   `--fork-session`; codex's `resume`/`fork`/`--last`) is stripped from the recorded
   flags. It has to be: `restore` supplies its own `--resume`, claude honours the LAST

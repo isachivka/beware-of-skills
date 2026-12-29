@@ -39,6 +39,7 @@ import json
 import glob
 import time
 import argparse
+import ctypes
 import subprocess
 
 HOME = os.path.expanduser("~")
@@ -96,8 +97,91 @@ def slug(cwd):
 def load_tree():
     d = agtermctl("tree", "--json")
     if isinstance(d, dict):
-        return d.get("result", {}).get("tree", {})
+        return fill_unloaded(d.get("result", {}).get("tree", {}), _zmx_entries,
+                             _leader_argv())
     return {}
+
+
+def _zmx_entries():
+    d = agtermctl("zmx", "list", "--json")
+    if isinstance(d, dict):
+        return d.get("result", {}).get("zmx", {}).get("entries")
+    return None
+
+
+def fill_unloaded(tree, entries, leader_argv):
+    """Fill in the foreground of panes agterm has not loaded since its launch.
+
+    After a relaunch in Live sessions mode a hidden split keeps running in its zmx
+    daemon, but until it is shown the tree reports no foreground for it. Read as an
+    empty pane, its live agent would be resumed a second time."""
+    missing = {}
+    for ws in tree.get("workspaces", []):
+        for s in ws.get("sessions", []):
+            pid = (s.get("id") or "").upper()
+            if not s.get("foreground"):
+                missing[(pid, "left")] = (s, "foreground")
+            if not s.get("splitForeground") and any(
+                    x.get("kind") == "right" for x in s.get("surfaces") or []):
+                missing[(pid, "right")] = (s, "splitForeground")
+    if not missing:
+        return tree
+    for e in entries() or []:
+        key = ((e.get("sessionID") or "").upper(), e.get("pane"))
+        if key in missing and e.get("observation") == "running" and e.get("leaderPID"):
+            argv = leader_argv(e["leaderPID"])
+            if argv:
+                node, field = missing[key]
+                node[field] = argv
+    return tree
+
+
+def _leader_argv():
+    """leader pid -> argv of the program in front of it; reads ps once, when first asked."""
+    table = []
+
+    def read(leader):
+        if not table:
+            try:
+                out = subprocess.run(["ps", "-Ao", "pid=,pgid=,tpgid="],
+                                     capture_output=True, text=True, timeout=15).stdout
+            except Exception:
+                return []
+            table.extend(tuple(map(int, line.split())) for line in out.splitlines())
+        return leader_foreground(leader, table, process_argv)
+    return read
+
+
+def leader_foreground(leader, table, argv_of):
+    """The argv in the foreground of the terminal `leader` runs on. A launcher shell
+    (`zsh -lc 'claude …'`) shares its group with the agent, so an agent in the group
+    wins over the group's own leader."""
+    group = next((tpgid for pid, _g, tpgid in table if pid == leader), None)
+    if not group or group < 0:
+        return []
+    for pid in sorted(pid for pid, pgid, _t in table if pgid == group):
+        argv = argv_of(pid)
+        if argv and os.path.basename(argv[0]) in AGENTS:
+            return argv
+    return argv_of(group) or []
+
+
+def process_argv(pid):
+    """A process's argv from the kernel (KERN_PROCARGS2), word for word: `ps` joins the
+    words with spaces, which splits a quoted prompt or path."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)            # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return []
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return []
+    raw = buf.raw[:size.value]
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    _path, _, rest = raw[4:].partition(b"\0")
+    words = rest.lstrip(b"\0").split(b"\0")[:argc]
+    return [w.decode("utf-8", "replace") for w in words]
 
 
 def iter_agent_panes(tree):
